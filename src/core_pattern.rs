@@ -10,13 +10,20 @@
 //! would defeat the pre-reap snapshot. A non-zero limit bounds how many
 //! crashes may have `/proc/<pid>` held open for their handler at once.
 //!
+//! The previous values are also saved to files next to the handler config. A
+//! daemon that is killed (out of memory, a node problem) does not restore
+//! them; the next daemon, or the chart's cleanup worker, then does it from the
+//! files. `/run` and the sysctls both start fresh at a reboot.
+//!
 //! The sysctl paths are injectable so the save -> set -> restore logic is
 //! unit-testable against temp files instead of the real `/proc/sys`.
 
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, ensure};
-use tracing::warn;
+use tracing::{info, warn};
+
+use crate::host::write_private_file;
 
 /// Max crashes concurrently held open for a handler.
 pub const DEFAULT_PIPE_LIMIT: u32 = 128;
@@ -33,6 +40,16 @@ const KERNEL_DEFAULT_PATTERN: &str = "core";
 /// The kernel's own `core_pipe_limit` default.
 const KERNEL_DEFAULT_PIPE_LIMIT: &str = "0";
 
+/// Holds the node's own `core_pattern` while ours is installed. The chart's
+/// cleanup worker reads it too (`_helpers.tpl`).
+pub const SAVED_PATTERN_FILE: &str = "core_pattern.orig";
+
+/// Holds the node's own `core_pipe_limit` while ours is installed.
+pub const SAVED_PIPE_LIMIT_FILE: &str = "core_pipe_limit.orig";
+
+/// The handler's arguments in `core_pattern`.
+const HANDLER_ARGS: &str = " capture %P %s %t %E";
+
 /// The kernel keeps at most this many bytes of `core_pattern`
 /// (`CORENAME_MAX_SIZE`, with the terminating NUL) and cuts the rest.
 const MAX_PATTERN_LEN: usize = 127;
@@ -41,7 +58,13 @@ const MAX_PATTERN_LEN: usize = 127;
 /// `|<handler> capture %P %s %t %E`.
 #[must_use]
 pub fn build_pattern(handler_path: &Path) -> String {
-    format!("|{} capture %P %s %t %E", handler_path.display())
+    format!("|{}{HANDLER_ARGS}", handler_path.display())
+}
+
+/// Whether `pattern` routes to a coredrop handler, at any path: the handler
+/// path can change between the daemon that was killed and this one.
+fn is_our_pattern(pattern: &str) -> bool {
+    pattern.starts_with('|') && pattern.trim_end().ends_with(HANDLER_ARGS)
 }
 
 /// Installs our `core_pattern` + `core_pipe_limit` on construction and
@@ -52,23 +75,26 @@ pub struct CorePatternGuard {
     pipe_limit_path: PathBuf,
     prev_pattern: String,
     prev_pipe_limit: String,
+    state_dir: PathBuf,
 }
 
 impl CorePatternGuard {
     /// Install against caller-supplied sysctl paths. The daemon passes the real
-    /// `/proc/sys/kernel/*` paths; tests pass temp files.
+    /// `/proc/sys/kernel/*` paths; tests pass temp files. The previous values
+    /// are saved in `state_dir` until they are restored.
     ///
     /// # Errors
     ///
     /// Fails when `handler_path` is not absolute, contains whitespace or `%`,
     /// or makes the pattern too long (the kernel would not run it), or when the pattern file cannot be read (to
-    /// save the previous value) or written. A failed `core_pipe_limit` write
-    /// only warns.
+    /// save the previous value) or written. A failed `core_pipe_limit` write,
+    /// or a failure to save the previous values in `state_dir`, only warns.
     pub fn install_at(
         handler_path: &Path,
         pipe_limit: u32,
         pattern_path: PathBuf,
         pipe_limit_path: PathBuf,
+        state_dir: &Path,
     ) -> Result<Self> {
         // The kernel splits core_pattern on whitespace, expands `%`
         // specifiers, cuts it at MAX_PATTERN_LEN, and runs the first word as
@@ -92,16 +118,15 @@ impl CorePatternGuard {
         let mut prev_pipe_limit = std::fs::read_to_string(&pipe_limit_path).unwrap_or_default();
         // A daemon killed without a clean shutdown leaves our pattern and
         // pipe limit in place. Saving them as the previous values would keep
-        // the node on our settings after we stop. The real previous values
-        // are lost, so use the kernel defaults.
-        if prev_pattern.trim_end() == pattern {
-            warn!(
-                "core_pattern already routes to our handler (previous daemon did not restore it); will restore the kernel defaults"
-            );
-            prev_pattern = KERNEL_DEFAULT_PATTERN.to_string();
-            if !prev_pipe_limit.is_empty() {
-                prev_pipe_limit = KERNEL_DEFAULT_PIPE_LIMIT.to_string();
+        // the node on our settings after we stop.
+        if is_our_pattern(&prev_pattern) {
+            let had_pipe_limit = !prev_pipe_limit.is_empty();
+            (prev_pattern, prev_pipe_limit) = read_saved(state_dir);
+            if !had_pipe_limit {
+                prev_pipe_limit.clear();
             }
+        } else if let Err(e) = save(state_dir, &prev_pattern, &prev_pipe_limit) {
+            warn!(error = %e, dir = %state_dir.display(), "could not save the node's core_pattern; if this daemon is killed, the kernel defaults are restored instead");
         }
 
         std::fs::write(&pattern_path, &pattern)
@@ -116,6 +141,7 @@ impl CorePatternGuard {
             pipe_limit_path,
             prev_pattern,
             prev_pipe_limit,
+            state_dir: state_dir.to_path_buf(),
         })
     }
 
@@ -133,6 +159,7 @@ impl CorePatternGuard {
     /// failure is logged, not fatal. A pattern that another tool wrote after
     /// the install stays: restoring over it would undo that tool's change.
     pub fn restore(&self) {
+        let mut restored = true;
         match self.checker().check() {
             Ok(Some(current)) => warn!(
                 core_pattern = current,
@@ -142,6 +169,7 @@ impl CorePatternGuard {
             Ok(None) | Err(_) => {
                 if let Err(e) = std::fs::write(&self.pattern_path, &self.prev_pattern) {
                     warn!(error = %e, "failed to restore core_pattern");
+                    restored = false;
                 }
             }
         }
@@ -149,7 +177,49 @@ impl CorePatternGuard {
             && let Err(e) = std::fs::write(&self.pipe_limit_path, &self.prev_pipe_limit)
         {
             warn!(error = %e, "failed to restore core_pipe_limit");
+            restored = false;
         }
+        // Keep the files after a failure: the cleanup worker can still use them.
+        if restored {
+            for file in [SAVED_PATTERN_FILE, SAVED_PIPE_LIMIT_FILE] {
+                let _ = std::fs::remove_file(self.state_dir.join(file));
+            }
+        }
+    }
+}
+
+/// Save the node's own values, the pattern last: [`read_saved`] uses the
+/// files only when the pattern is there.
+fn save(state_dir: &Path, pattern: &str, pipe_limit: &str) -> std::io::Result<()> {
+    // An older pattern must not be paired with the new pipe limit.
+    let _ = std::fs::remove_file(state_dir.join(SAVED_PATTERN_FILE));
+    write_private_file(
+        &state_dir.join(SAVED_PIPE_LIMIT_FILE),
+        pipe_limit.as_bytes(),
+    )?;
+    write_private_file(&state_dir.join(SAVED_PATTERN_FILE), pattern.as_bytes())
+}
+
+/// The values a killed daemon saved, or the kernel defaults.
+fn read_saved(state_dir: &Path) -> (String, String) {
+    let read = |file| {
+        std::fs::read_to_string(state_dir.join(file))
+            .ok()
+            .filter(|value| !value.trim().is_empty())
+    };
+    let default_pipe_limit = || KERNEL_DEFAULT_PIPE_LIMIT.to_string();
+    if let Some(pattern) = read(SAVED_PATTERN_FILE) {
+        info!(
+            core_pattern = pattern.trim_end(),
+            "the previous daemon did not restore core_pattern; using the value it saved"
+        );
+        let pipe_limit = read(SAVED_PIPE_LIMIT_FILE).unwrap_or_else(default_pipe_limit);
+        (pattern, pipe_limit)
+    } else {
+        warn!(
+            "core_pattern already routes to our handler, and no original value is saved; will restore the kernel defaults"
+        );
+        (KERNEL_DEFAULT_PATTERN.to_string(), default_pipe_limit())
     }
 }
 
@@ -210,6 +280,7 @@ mod tests {
                 16,
                 pattern.clone(),
                 pipe.clone(),
+                dir.path(),
             )
             .unwrap();
             assert_eq!(
@@ -230,9 +301,14 @@ mod tests {
         let pipe = dir.path().join("core_pipe_limit");
         std::fs::write(&pattern, "core\n").unwrap();
         std::fs::write(&pipe, "0\n").unwrap();
-        let guard =
-            CorePatternGuard::install_at(Path::new("/h/coredrop"), 16, pattern.clone(), pipe)
-                .unwrap();
+        let guard = CorePatternGuard::install_at(
+            Path::new("/h/coredrop"),
+            16,
+            pattern.clone(),
+            pipe,
+            dir.path(),
+        )
+        .unwrap();
         let guard = guard.checker();
         assert_eq!(guard.check().unwrap(), None);
 
@@ -257,9 +333,14 @@ mod tests {
         let pipe = dir.path().join("core_pipe_limit");
         std::fs::write(&pattern, "core\n").unwrap();
         std::fs::write(&pipe, "0\n").unwrap();
-        let guard =
-            CorePatternGuard::install_at(Path::new("/h/coredrop"), 16, pattern.clone(), pipe)
-                .unwrap();
+        let guard = CorePatternGuard::install_at(
+            Path::new("/h/coredrop"),
+            16,
+            pattern.clone(),
+            pipe,
+            dir.path(),
+        )
+        .unwrap();
 
         std::fs::write(&pattern, "|/usr/lib/systemd/systemd-coredump %P\n").unwrap();
         drop(guard);
@@ -283,8 +364,13 @@ mod tests {
             "/opt/%p/coredrop",
             &too_long,
         ] {
-            let result =
-                CorePatternGuard::install_at(Path::new(bad), 16, pattern.clone(), pipe.clone());
+            let result = CorePatternGuard::install_at(
+                Path::new(bad),
+                16,
+                pattern.clone(),
+                pipe.clone(),
+                dir.path(),
+            );
             assert!(result.is_err(), "{bad}");
         }
         assert_eq!(std::fs::read_to_string(&pattern).unwrap(), "core\n");
@@ -305,6 +391,7 @@ mod tests {
             16,
             dir.path().join("missing/core_pattern"),
             pipe.clone(),
+            dir.path(),
         );
         let Err(err) = result else {
             panic!("installing against a missing sysctl must fail");
@@ -333,11 +420,78 @@ mod tests {
                 16,
                 pattern.clone(),
                 pipe.clone(),
+                dir.path(),
             )
             .unwrap(),
         );
 
         assert_eq!(std::fs::read_to_string(&pattern).unwrap(), "core");
         assert_eq!(std::fs::read_to_string(&pipe).unwrap(), "0");
+    }
+
+    /// A daemon that was killed: the guard is never dropped.
+    fn install_and_get_killed(handler: &str, dir: &Path) {
+        let guard = CorePatternGuard::install_at(
+            Path::new(handler),
+            16,
+            dir.join("core_pattern"),
+            dir.join("core_pipe_limit"),
+            dir,
+        )
+        .unwrap();
+        std::mem::forget(guard);
+    }
+
+    #[test]
+    fn a_killed_daemon_does_not_lose_the_nodes_own_values() {
+        const OWN: &str = "|/usr/lib/systemd/systemd-coredump %P %u %g\n";
+        let dir = TempDir::new().unwrap();
+        let (pattern, pipe) = (
+            dir.path().join("core_pattern"),
+            dir.path().join("core_pipe_limit"),
+        );
+        std::fs::write(&pattern, OWN).unwrap();
+        std::fs::write(&pipe, "16\n").unwrap();
+
+        // Killed twice, the second time with another handler path.
+        install_and_get_killed("/h/coredrop", dir.path());
+        install_and_get_killed("/other/coredrop", dir.path());
+        assert!(is_our_pattern(&std::fs::read_to_string(&pattern).unwrap()));
+
+        drop(
+            CorePatternGuard::install_at(
+                Path::new("/h/coredrop"),
+                128,
+                pattern.clone(),
+                pipe.clone(),
+                dir.path(),
+            )
+            .unwrap(),
+        );
+        assert_eq!(std::fs::read_to_string(&pattern).unwrap(), OWN);
+        assert_eq!(std::fs::read_to_string(&pipe).unwrap(), "16\n");
+        for file in [SAVED_PATTERN_FILE, SAVED_PIPE_LIMIT_FILE] {
+            assert!(!dir.path().join(file).exists(), "{file} is removed");
+        }
+    }
+
+    #[test]
+    fn install_works_when_the_values_cannot_be_saved() {
+        let dir = TempDir::new().unwrap();
+        let pattern = dir.path().join("core_pattern");
+        let pipe = dir.path().join("core_pipe_limit");
+        std::fs::write(&pattern, "core\n").unwrap();
+        std::fs::write(&pipe, "0\n").unwrap();
+        drop(
+            CorePatternGuard::install_at(
+                Path::new("/h/coredrop"),
+                16,
+                pattern.clone(),
+                pipe,
+                &dir.path().join("missing"),
+            )
+            .unwrap(),
+        );
+        assert_eq!(std::fs::read_to_string(&pattern).unwrap(), "core\n");
     }
 }

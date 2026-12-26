@@ -14,6 +14,25 @@ use tokio::sync::watch;
 use tokio::time::Instant;
 use tracing::warn;
 
+/// Size of one part of a multipart upload.
+const PART_BYTES: usize = 10 * 1024 * 1024;
+
+/// Parts that all uploads together send at the same time, each held in
+/// memory. With [`PART_BYTES`] this is 120 MiB, about half of the chart's
+/// memory limit.
+const MAX_PARTS: usize = 12;
+
+/// Parts one upload sends at the same time, at most.
+const MAX_PARTS_PER_UPLOAD: usize = 8;
+
+/// How many parts each of `uploads` concurrent uploads may send at the same
+/// time, so that all together hold at most 12 parts (120 MiB) in memory. An
+/// upload needs at least one part, so more than 12 uploads use more memory.
+#[must_use]
+pub fn parts_per_upload(uploads: usize) -> usize {
+    (MAX_PARTS / uploads.max(1)).clamp(1, MAX_PARTS_PER_UPLOAD)
+}
+
 /// Tells uploads in progress to stop. Once the value is `true`, a running
 /// [`upload_file`] aborts its multipart upload and returns an error.
 pub type Cancel = watch::Receiver<bool>;
@@ -62,7 +81,8 @@ pub async fn put_object(store: &Arc<dyn ObjectStore>, key: &str, bytes: Vec<u8>)
 }
 
 /// Stream the file at `path` to `key`, as a multipart upload when it is large.
-/// The file is never held in memory whole.
+/// The file is never held in memory whole: at most `parts` parts are, however
+/// slow the store is.
 ///
 /// # Errors
 ///
@@ -74,13 +94,15 @@ pub async fn upload_file(
     store: &Arc<dyn ObjectStore>,
     path: &Path,
     key: &str,
+    parts: usize,
     deadline_at: Option<Instant>,
     cancel: &mut Cancel,
 ) -> Result<()> {
     let mut file = tokio::fs::File::open(path)
         .await
         .with_context(|| format!("opening {}", path.display()))?;
-    let mut writer = BufWriter::new(store.clone(), ObjectPath::from(key));
+    let mut writer = BufWriter::with_capacity(store.clone(), ObjectPath::from(key), PART_BYTES)
+        .with_max_concurrency(parts);
     let copied = bounded(
         tokio::io::copy(&mut file, &mut writer),
         deadline_at,
@@ -277,6 +299,7 @@ mod tests {
     struct StalledParts {
         aborts: Arc<std::sync::atomic::AtomicUsize>,
         started: Arc<tokio::sync::Notify>,
+        parts: Arc<std::sync::atomic::AtomicUsize>,
     }
 
     impl std::fmt::Display for StalledParts {
@@ -288,11 +311,13 @@ mod tests {
     #[derive(Debug)]
     struct StalledUpload {
         aborts: Arc<std::sync::atomic::AtomicUsize>,
+        parts: Arc<std::sync::atomic::AtomicUsize>,
     }
 
     #[async_trait::async_trait]
     impl object_store::MultipartUpload for StalledUpload {
         fn put_part(&mut self, _data: PutPayload) -> object_store::UploadPart {
+            self.parts.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             Box::pin(std::future::pending())
         }
 
@@ -326,6 +351,7 @@ mod tests {
             self.started.notify_one();
             Ok(Box::new(StalledUpload {
                 aborts: self.aborts.clone(),
+                parts: self.parts.clone(),
             }))
         }
 
@@ -381,16 +407,56 @@ mod tests {
         let store: Arc<dyn ObjectStore> = Arc::new(stalled);
         let (stop, mut cancel) = watch::channel(false);
 
-        let upload =
-            tokio::spawn(
-                async move { upload_file(&store, &path, "core.zst", None, &mut cancel).await },
-            );
+        let upload = tokio::spawn(async move {
+            upload_file(&store, &path, "core.zst", 1, None, &mut cancel).await
+        });
         started.notified().await;
         stop.send(true).unwrap();
 
         let err = upload.await.unwrap().unwrap_err();
         assert!(format!("{err:#}").contains("upload stopped"), "{err:#}");
         assert_eq!(aborts.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn uploads_share_the_part_budget() {
+        for uploads in 1..=MAX_PARTS {
+            let parts = parts_per_upload(uploads);
+            assert!(parts >= 1 && parts * uploads <= MAX_PARTS, "{uploads}");
+        }
+        assert_eq!(parts_per_upload(2), 6, "the default concurrency");
+        assert_eq!(parts_per_upload(64), 1);
+    }
+
+    /// A store that never answers: the upload reads no more of the file than
+    /// its share of the part budget.
+    #[tokio::test]
+    async fn a_slow_store_does_not_grow_the_parts_in_memory() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join("core.zst");
+        let file = std::fs::File::create(&path).unwrap();
+        file.set_len(8 * PART_BYTES as u64).unwrap();
+        let stalled = StalledParts::default();
+        let parts = stalled.parts.clone();
+        let store: Arc<dyn ObjectStore> = Arc::new(stalled);
+        let (stop, mut cancel) = watch::channel(false);
+        let sent = || parts.load(std::sync::atomic::Ordering::SeqCst);
+
+        let upload = tokio::spawn(async move {
+            upload_file(&store, &path, "core.zst", 3, None, &mut cancel).await
+        });
+        tokio::time::timeout(std::time::Duration::from_secs(30), async {
+            while sent() < 3 {
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        assert_eq!(sent(), 3, "no part past the share");
+
+        stop.send(true).unwrap();
+        assert!(upload.await.unwrap().is_err());
     }
 
     /// The Helm chart hard-codes a copy of [`ALLOWED_STORE_OPTS`] so it can

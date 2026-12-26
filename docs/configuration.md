@@ -20,7 +20,7 @@ For the Helm values that set these flags, see the
 | `--spool-max-size` | `10Gi` | Spool size cap; 0 = no cap |
 | `--spool-min-free-percent` | 15 | Free-space floor of the spool's filesystem; below it nothing is written |
 | `--spool-max-age-secs` | 7 days | Age past which a capture that still fails to upload is deleted; 0 = never |
-| `--upload-concurrency` | 2 | Captures uploaded at the same time |
+| `--upload-concurrency` | 2 | Captures uploaded at the same time. They share 120 MiB of buffers; each one above 12 needs 10 MiB more |
 | `--upload-timeout-secs` | 600 | Time limit for one upload attempt of one capture; 0 = no limit |
 | `--shutdown-flush-secs` | 25 | Time the daemon keeps uploading after SIGTERM |
 | `--crictl-timeout-secs` | 10 | `crictl inspect` timeout in the handler; 0 = no timeout |

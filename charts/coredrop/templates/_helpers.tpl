@@ -106,20 +106,6 @@ spec:
             - -c
             - |
               set -e
-              # For a daemon killed without a clean shutdown: if core_pattern still
-              # points at our handler, reset it to the kernel default. The original
-              # value is unknown at this point. This runs before the binary is
-              # removed, so no crash is routed to a missing handler.
-              pattern=$(cat /host/sysctl/core_pattern)
-              case "$pattern" in
-                *"$BIN_DIR/coredrop"*)
-                  printf 'core' > /host/sysctl/core_pattern
-                  # The daemon raised core_pipe_limit too; put back the
-                  # kernel default.
-                  printf '0' > /host/sysctl/core_pipe_limit
-                  ;;
-              esac
-
               # The parent of each directory is what gets mounted, not the
               # directory itself: a hostPath mounted at its own path is a mount
               # point inside this container, and rmdir on a mount point always
@@ -130,10 +116,26 @@ spec:
               run_dir="/host/run-parent/$RUN_BASE"
               spool_dir="/host/spool-parent/$SPOOL_BASE"
 
+              # For a daemon killed without a clean shutdown: if core_pattern still
+              # points at our handler, restore the values the daemon saved, or
+              # the kernel defaults when there are none. This runs before the
+              # binary is removed, so no crash is routed to a missing handler.
+              pattern=$(cat /host/sysctl/core_pattern)
+              case "$pattern" in
+                *"$BIN_DIR/coredrop"*)
+                  orig_pattern=$(cat "$run_dir/core_pattern.orig" 2>/dev/null || true)
+                  orig_limit=$(cat "$run_dir/core_pipe_limit.orig" 2>/dev/null || true)
+                  # The pattern holds `%` characters: never use it as a format.
+                  printf '%s' "${orig_pattern:-core}" > /host/sysctl/core_pattern
+                  printf '%s' "${orig_limit:-0}" > /host/sysctl/core_pipe_limit
+                  ;;
+              esac
+
               rm -f "$bin_dir/coredrop"
               rm -f "$run_dir/handler.json"
               rm -f "$run_dir/events.sock"
               rm -f "$run_dir/recent.json"
+              rm -f "$run_dir/core_pattern.orig" "$run_dir/core_pipe_limit.orig"
               # Only the spool's own subdirectories, never the configured
               # directory's other contents: spool.hostDir is user input.
               rm -rf "$spool_dir/incoming" "$spool_dir/ready"

@@ -584,7 +584,7 @@ async fn run_past_the_capture_limit_only_reports_the_crash() {
 /// `core_pipe_limit` slot) forever. Once the deadline passes, the partial core
 /// is deleted, the snapshot and a `core_write_timeout` manifest are spooled, and
 /// the crash refunds its rate-limit budget.
-#[tokio::test(start_paused = true)]
+#[tokio::test]
 async fn run_core_write_timeout_keeps_metadata_and_refunds_budget() {
     use tokio::io::AsyncReadExt;
     let _guard = common::SPAWN_LOCK.lock().await;
@@ -596,7 +596,7 @@ async fn run_core_write_timeout_keeps_metadata_and_refunds_budget() {
     let (listener, sock_path) = bind_events_listener(tmp.path());
 
     let mut config = base_config(tmp.path());
-    config.core_write_timeout_secs = 5;
+    config.core_write_timeout_secs = 1;
     config.max_cores_per_pod_per_hour = 1;
     config.event_socket_path = sock_path;
 

@@ -17,6 +17,9 @@ use tracing::warn;
 /// Size of one part of a multipart upload.
 const PART_BYTES: usize = 10 * 1024 * 1024;
 
+/// Bytes read from the spool at a time.
+const READ_BYTES: usize = 1024 * 1024;
+
 /// Parts that all uploads together send at the same time, each held in
 /// memory. With [`PART_BYTES`] this is 120 MiB, about half of the chart's
 /// memory limit.
@@ -98,13 +101,16 @@ pub async fn upload_file(
     deadline_at: Option<Instant>,
     cancel: &mut Cancel,
 ) -> Result<()> {
-    let mut file = tokio::fs::File::open(path)
+    let file = tokio::fs::File::open(path)
         .await
         .with_context(|| format!("opening {}", path.display()))?;
+    // Each read of a tokio file goes through another thread, so read much at a
+    // time.
+    let mut file = tokio::io::BufReader::with_capacity(READ_BYTES, file);
     let mut writer = BufWriter::with_capacity(store.clone(), ObjectPath::from(key), PART_BYTES)
         .with_max_concurrency(parts);
     let copied = bounded(
-        tokio::io::copy(&mut file, &mut writer),
+        tokio::io::copy_buf(&mut file, &mut writer),
         deadline_at,
         cancel,
         "sending",

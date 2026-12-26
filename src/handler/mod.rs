@@ -37,6 +37,8 @@ pub mod redact;
 pub mod snapshot;
 
 use std::ffi::{OsStr, OsString};
+use std::os::fd::{AsFd, OwnedFd};
+use std::os::unix::fs::FileTypeExt;
 use std::path::Path;
 use std::pin::Pin;
 use std::task::{Context as TaskContext, Poll};
@@ -102,18 +104,42 @@ fn parse_number<T: std::str::FromStr>(arg: &OsStr) -> Option<T> {
     arg.to_str()?.parse().ok()
 }
 
-/// The kernel's core pipe on stdin. Dropping it points fd 0 at `/dev/null`,
-/// which closes the handler's end of the pipe: the kernel then reaps the
-/// crashed process and frees its `core_pipe_limit` slot while the handler goes
-/// on with crictl and the manifest. Dropping tokio's `Stdin` alone does not
-/// close fd 0.
-pub struct KernelPipe(tokio::io::Stdin);
+/// The kernel's core pipe. Dropping it closes the handler's end of the pipe:
+/// the kernel then reaps the crashed process and frees its `core_pipe_limit`
+/// slot while the handler goes on with crictl and the manifest.
+///
+/// The pipe is read without blocking. A blocking read cannot be cancelled, and
+/// while it runs the pipe stays open, whatever happens to its descriptor.
+pub struct KernelPipe(PipeEnd);
+
+enum PipeEnd {
+    Pipe(tokio::net::unix::pipe::Receiver),
+    /// Not a pipe: a core piped in by hand from a file.
+    File(tokio::fs::File),
+}
 
 impl KernelPipe {
-    /// The core pipe the kernel connected to the handler's stdin.
-    #[must_use]
-    pub fn stdin() -> Self {
-        Self(tokio::io::stdin())
+    /// Take the core pipe the kernel connected to the handler's stdin. Stdin
+    /// itself becomes `/dev/null`, so that this is the only descriptor of the
+    /// pipe.
+    ///
+    /// # Errors
+    ///
+    /// Fails when the descriptors cannot be set up.
+    pub fn stdin() -> std::io::Result<Self> {
+        let pipe = std::io::stdin().as_fd().try_clone_to_owned()?;
+        rustix::stdio::dup2_stdin(std::fs::File::open("/dev/null")?)?;
+        Self::new(pipe)
+    }
+
+    fn new(core: OwnedFd) -> std::io::Result<Self> {
+        let core = std::fs::File::from(core);
+        let end = if core.metadata()?.file_type().is_fifo() {
+            PipeEnd::Pipe(tokio::net::unix::pipe::Receiver::from_file(core)?)
+        } else {
+            PipeEnd::File(tokio::fs::File::from_std(core))
+        };
+        Ok(Self(end))
     }
 }
 
@@ -123,16 +149,9 @@ impl AsyncRead for KernelPipe {
         cx: &mut TaskContext<'_>,
         buf: &mut ReadBuf<'_>,
     ) -> Poll<std::io::Result<()>> {
-        Pin::new(&mut self.get_mut().0).poll_read(cx, buf)
-    }
-}
-
-impl Drop for KernelPipe {
-    fn drop(&mut self) {
-        let released = std::fs::File::open("/dev/null")
-            .and_then(|null| rustix::stdio::dup2_stdin(&null).map_err(std::io::Error::from));
-        if let Err(e) = released {
-            warn!(error = %e, "releasing the core pipe failed; the kernel waits for the handler to exit");
+        match &mut self.get_mut().0 {
+            PipeEnd::Pipe(pipe) => Pin::new(pipe).poll_read(cx, buf),
+            PipeEnd::File(file) => Pin::new(file).poll_read(cx, buf),
         }
     }
 }
@@ -698,6 +717,33 @@ fn signal_name(sig: i32) -> Option<&'static str> {
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::*;
+
+    /// A dump that stalls with the pipe open, for example on memory mapped from
+    /// a hung network volume. The deadline ends the drain, and dropping the
+    /// pipe releases it: the writer's next write fails.
+    #[tokio::test]
+    async fn a_stalled_dump_ends_at_the_deadline_and_releases_the_pipe() {
+        use std::io::Write;
+        let (reader, mut kernel) = std::io::pipe().unwrap();
+        kernel.write_all(b"the first bytes of a core").unwrap();
+        let mut pipe = KernelPipe::new(reader.into()).unwrap();
+        let dir = tempfile::TempDir::new().unwrap();
+
+        let err = CoreDrain::new(dir.path().join("core.zst"), 0, u64::MAX, None)
+            .drain_core(&mut pipe, Some(std::time::Duration::from_millis(100)))
+            .await
+            .unwrap_err();
+        assert_eq!(
+            err.downcast_ref::<CoreWriteTimeout>(),
+            Some(&CoreWriteTimeout { bytes: 25 })
+        );
+
+        drop(pipe);
+        assert_eq!(
+            kernel.write_all(b"more").unwrap_err().kind(),
+            std::io::ErrorKind::BrokenPipe
+        );
+    }
 
     fn args(v: &[&str]) -> Vec<OsString> {
         v.iter().map(OsString::from).collect()

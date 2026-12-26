@@ -20,8 +20,8 @@ tokio = { version = "1", features = [
     "rt-multi-thread",
     "signal",
     "io-util",
-    "io-std",
     "fs",
+    "net",
     "process",
     "time",
 ] }
@@ -35,9 +35,11 @@ serde_norway = "0.9.42"
 # In-memory tar of the pre-reap /proc snapshot
 tar = "0.4"
 
-# Core upload: stream core fd -> zstd -> sha256 -> object store, never buffering
+# Core drain: kernel pipe -> zstd -> sha256 -> spool file
+zstd = { version = "0.14", default-features = false }
+
+# Upload of the spool
 object_store = { version = "0.14", features = ["aws", "gcp", "azure"] }
-async-compression = { version = "0.4", features = ["tokio", "zstd"] }
 sha2 = "0.11"
 url = "2"
 
@@ -59,7 +61,7 @@ hyper-util = { version = "0.1", features = ["server", "tokio"] }
 http-body-util = "0.1"
 
 # flock for the rate-limit state file, statvfs for the spool free-space check,
-# and dup2 to release the kernel's core pipe (already transitive via tar -> xattr)
+# and dup2 to take the kernel's core pipe off stdin (already transitive via tar -> xattr)
 rustix = { version = "1", features = ["fs", "stdio"] }
 
 # Hand-rolled Kubernetes Event client (daemon side only): already transitive

@@ -18,8 +18,7 @@ use anyhow::Result;
 use coredrop::config::HandlerConfig;
 use coredrop::handler::{CaptureArgs, KernelPipe, run as run_handler};
 
-#[tokio::main]
-async fn main() -> Result<()> {
+fn main() -> Result<()> {
     tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()),
@@ -41,13 +40,18 @@ async fn main() -> Result<()> {
             // hostPath config. Without it, the defaults store nothing.
             let config =
                 HandlerConfig::read(coredrop::config::DEFAULT_CONFIG_PATH).unwrap_or_default();
-            run_handler(capture_args, &config, KernelPipe::stdin()).await
+            // One thread is enough for one crash. The default runtime starts
+            // one per CPU, for every crash.
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()?
+                .block_on(async { run_handler(capture_args, &config, KernelPipe::stdin()?).await })
         }
         // Run by the readiness/liveness probes, with the daemon's flags (in
         // the chart, `--config`); the error is the probe's failure reason.
         Some("check") => {
             coredrop::daemon::check(argv.iter().take(1).chain(&argv[2..]).cloned().collect())
         }
-        _ => coredrop::daemon::main(argv).await,
+        _ => tokio::runtime::Runtime::new()?.block_on(coredrop::daemon::main(argv)),
     }
 }

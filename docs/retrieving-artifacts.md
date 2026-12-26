@@ -45,8 +45,8 @@ the core is incomplete:
 | `interrupted` | The kernel stopped the dump early, for example because the pod was deleted during the dump |
 | `stream_error` | Reading the core failed |
 
-`core.size_bytes` is the full size of the core, also when it is truncated. gdb
-can open a truncated core, but some memory is missing.
+`core.size_bytes` is the full size of the core, also when it is truncated. When
+the core's ELF headers do not declare the size, it is the bytes read. gdb can open a truncated core, but some memory is missing.
 
 Run `zstd -d core.zst`, then `gdb <binary> core`. Match the manifest's
 `build_id` against your symbol store.

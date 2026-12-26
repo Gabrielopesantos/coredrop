@@ -84,7 +84,7 @@ Defaults are in [docs/configuration.md](docs/configuration.md).
   regardless; treat the bucket accordingly.
 - **Size cap** - stored core bytes are capped per crash; the rest of the
   core is not read, so the crashed process exits sooner. The manifest records
-  `truncated` and the full size.
+  `truncated` and the full size, as the core's ELF headers declare it.
 - **Spool quota** - the spool has a size cap and a free-space floor. A core
   that does not fit is dropped (with its snapshot) or truncated; its manifest
   is still written (see the [chart README](charts/coredrop/README.md#spool)).

@@ -235,11 +235,11 @@ where
                 return Err(CoreWriteTimeout { bytes: drained }.into());
             }
             Ok(Ok(0)) => {
-                let declared = probe.size();
-                if declared.is_some_and(|size| size > drained) {
+                if probe.is_cut_off(drained) {
                     warn!(
                         drained,
-                        declared, "core stream ended early - finalizing partial core as truncated"
+                        declared = probe.size(),
+                        "core stream ended early - finalizing partial core as truncated"
                     );
                     break Some(TruncatedReason::Interrupted);
                 }
@@ -282,7 +282,9 @@ where
                 }
             }
         }
-        if take < n {
+        // At exactly the cap, the declared size tells that more follows: do
+        // not wait for it, the dump can stall.
+        if take < n || (written >= cap && probe.is_cut_off(drained)) {
             warn!(cap, "core exceeds size cap - storing first {cap} bytes");
             break Some(TruncatedReason::SizeCap);
         }
@@ -477,6 +479,19 @@ mod tests {
         assert_eq!(stats.full_size(), 4_000_000);
         let stored = std::fs::read(bundle.path(CORE_FILE)).unwrap();
         assert_eq!(unzstd(&stored).await, &core[..1_000_000]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_stall_at_exactly_the_cap_keeps_the_core() {
+        let core = synthetic_core(4 << 20);
+        let (_dir, _spool, bundle) = bundle();
+        let mut reader = (&core[..1 << 20]).chain(StallReader);
+        let deadline = Some(Duration::from_secs(1));
+        let stats = drain(&bundle, &mut reader, 1 << 20, u64::MAX, deadline)
+            .await
+            .unwrap();
+        assert_eq!(stats.truncated, Some(TruncatedReason::SizeCap));
+        assert_eq!(stats.bytes, 1 << 20);
     }
 
     #[tokio::test]

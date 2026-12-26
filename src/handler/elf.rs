@@ -139,6 +139,15 @@ impl CoreSizeProbe {
         self.size
     }
 
+    /// Whether a stream that ended after `read` bytes was cut off: before the
+    /// declared size, or inside the headers that declare it.
+    pub(crate) fn is_cut_off(&self, read: u64) -> bool {
+        match self.size {
+            Some(size) => size > read,
+            None => !self.done && self.head.starts_with(b"\x7fELF") && self.needed().is_some(),
+        }
+    }
+
     /// Bytes from the start of the core that hold all the headers. `None`
     /// when `head` is not the start of a core with a usable header table.
     fn needed(&self) -> Option<usize> {
@@ -248,6 +257,19 @@ pub(crate) mod tests {
             Some(100_000),
             "the headers are enough"
         );
+    }
+
+    #[test]
+    fn a_stream_that_ends_in_the_headers_is_cut_off() {
+        let core = synthetic_core(10_000);
+        for (sent, cut_off) in [(10, true), (100, true), (9_999, true), (10_000, false)] {
+            let mut probe = CoreSizeProbe::default();
+            probe.push(&core[..sent]);
+            assert_eq!(probe.is_cut_off(sent as u64), cut_off, "{sent} bytes");
+        }
+        let mut probe = CoreSizeProbe::default();
+        probe.push(b"not a core");
+        assert!(!probe.is_cut_off(10));
     }
 
     #[test]

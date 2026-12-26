@@ -131,6 +131,28 @@ impl Spool {
             .sum()
     }
 
+    /// Whether the spool's filesystem is above its `min_free_percent` floor.
+    /// Below it a capture writes nothing at all, not even a manifest: the
+    /// kubelet evicts pods when the disk fills up. A failed check does not
+    /// block the capture.
+    #[must_use]
+    pub fn above_free_floor(&self, min_free_percent: u8) -> bool {
+        self.disk_headroom(min_free_percent) > 0
+    }
+
+    /// Free bytes above the floor; `u64::MAX` when they cannot be read.
+    fn disk_headroom(&self, min_free_percent: u8) -> u64 {
+        match free_headroom(&self.root, min_free_percent) {
+            Ok(bytes) => bytes,
+            // No spool yet: the first capture creates it.
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => u64::MAX,
+            Err(e) => {
+                warn!(error = %e, root = %self.root.display(), "spool free-space check failed; not limiting by free space");
+                u64::MAX
+            }
+        }
+    }
+
     /// How many compressed bytes the next core may use: the lower of the
     /// headroom under `max_bytes` (`0` = no cap) and the headroom above the
     /// `min_free_percent` floor of the filesystem. `0` means the spool is
@@ -142,14 +164,7 @@ impl Spool {
         } else {
             max_bytes.saturating_sub(self.usage_bytes())
         };
-        let disk = match free_headroom(&self.root, min_free_percent) {
-            Ok(bytes) => bytes,
-            Err(e) => {
-                warn!(error = %e, root = %self.root.display(), "spool free-space check failed; not limiting by free space");
-                u64::MAX
-            }
-        };
-        quota.min(disk)
+        quota.min(self.disk_headroom(min_free_percent))
     }
 }
 
@@ -468,6 +483,17 @@ mod tests {
             spool.core_budget(u64::MAX, 100),
             0,
             "a 100% floor is never met"
+        );
+    }
+
+    #[test]
+    fn free_floor_binds_only_when_the_disk_is_below_it() {
+        let (dir, spool, _bundle) = bundle();
+        assert!(spool.above_free_floor(0));
+        assert!(!spool.above_free_floor(100), "a 100% floor is never met");
+        assert!(
+            Spool::new(dir.path().join("not-created-yet")).above_free_floor(100),
+            "a missing spool does not block the first capture"
         );
     }
 

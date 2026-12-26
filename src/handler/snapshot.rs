@@ -41,8 +41,9 @@ pub struct SnapshotFile {
     pub truncated: bool,
 }
 
-/// The in-memory pre-reap snapshot of one faulting process.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// The in-memory pre-reap snapshot of one faulting process. The default is
+/// empty, for a crash that is only logged.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 #[allow(missing_docs)] // DTO: fields are self-explanatory.
 pub struct ProcSnapshot {
     pub build_id: Option<String>,

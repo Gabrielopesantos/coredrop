@@ -29,7 +29,7 @@ at startup.
 | capture.filter.exclude | list | `[]` | Never capture crashes that match one of these entries; wins over `include`. Example: `[{namespace: kube-system}, {container: istio-proxy}]`. |
 | capture.filter.include | list | `[]` | Capture only crashes that match one of these entries; empty captures all. Example: `[{namespace: "team-*"}]`. |
 | capture.maxCoreSize | string | `"2Gi"` | Truncate stored cores at this size, as a Kubernetes quantity (`2Gi`, `500M`) or a byte count. `0` = no limit. |
-| capture.maxCoresPerPodPerHour | int | `3` | Per-pod core upload budget per hour; excess crashes keep the manifest only. |
+| capture.maxCoresPerPodPerHour | int | `3` | Per-pod core upload budget per hour; further crashes keep only the manifest, and after 60 crashes in an hour they are only logged and counted. `0` = no limits. |
 | capture.redact | bool | `true` | Redact secrets in the `environ` and `cmdline` of the /proc snapshot. Leave true; the snapshot would carry the process's secrets. The core itself is never redacted. |
 | cleanup.enabled | bool | `true` | Run the post-delete cleanup DaemonSet on `helm uninstall`. |
 | cleanup.image | string | `"rancher/kubectl:v1.35.6"` | Image for the post-delete cleanup Job that drives the cleanup DaemonSet via kubectl. |
@@ -61,8 +61,8 @@ at startup.
 | serviceAccount.annotations | object | `{}` | Annotations on the daemon's ServiceAccount (e.g. cloud workload identity). |
 | spool.hostDir | string | `"/var/lib/coredrop/spool"` | Host path of the spool. Use a directory for coredrop only: the handler creates `incoming/` and `ready/` in it, and `helm uninstall` deletes them. |
 | spool.maxAgeSeconds | int | `604800` | Age in seconds past which a capture that still fails to upload is deleted (7 days default); 0 = never. |
-| spool.maxSize | string | `"10Gi"` | Cap on the spool's total size, as a Kubernetes quantity (`10Gi`, `500M`) or a byte count. Only core writes check it: a core that does not fit is dropped (with its snapshot) or truncated, and manifests are still written. `0` = no cap. |
-| spool.minFreePercent | int | `15` | Free-space floor of the spool's filesystem, in percent; below it cores are dropped. |
+| spool.maxSize | string | `"10Gi"` | Cap on the spool's total size, as a Kubernetes quantity (`10Gi`, `500M`) or a byte count. Only core writes check it: a core that does not fit is dropped (with its snapshot) or truncated, and its manifest is still written. `0` = no cap. |
+| spool.minFreePercent | int | `15` | Free-space floor of the spool's filesystem, in percent; below it nothing is written, and crashes are only logged and reported. |
 | tolerations | list | `[{"operator":"Exists"}]` | Pod tolerations (defaults to tolerating everything so it runs on all nodes). |
 | upload.concurrency | int | `2` | Captures uploaded at the same time. |
 | upload.shutdownFlushSeconds | int | `25` | On pod shutdown, seconds the daemon keeps uploading the spool. The pod's termination grace period is this plus 10. |
@@ -211,11 +211,11 @@ daemon --> uploads ready/ (upload.concurrency at a time) --> deletes the capture
 
 - **Size.** `spool.maxSize` caps the spool, and `spool.minFreePercent` keeps
   free space on its filesystem. The spool shares `/var/lib` with the kubelet,
-  which evicts pods under disk pressure, so keep both conservative. Only core
-  writes check them: manifests are still written when the spool is full.
-  When the spool is full before a core starts, the core and its snapshot are
-  dropped; its manifest is still spooled, with
-  `skipped_reason: spool_full`, and the pod gets a `CoreDumpSpoolFull` Event.
+  which evicts pods under disk pressure, so keep both conservative.
+  When the spool is at `maxSize` before a core starts, the core and its
+  snapshot are dropped; its manifest is still spooled, with
+  `skipped_reason: spool_full`. Below `minFreePercent` nothing is written, not
+  even the manifest. In both cases the pod gets a `CoreDumpSpoolFull` Event.
   When the spool fills while a core is written, the core is kept up to that
   point, marked `truncated_reason: spool_full`, and uploaded as usual. The
   handler checks the spool again while it writes a core, so concurrent crashes
@@ -233,8 +233,19 @@ daemon --> uploads ready/ (upload.concurrency at a time) --> deletes the capture
 
 ## Rate limit
 
-`capture.maxCoresPerPodPerHour` (default 3) is a per-pod sliding-window budget. The
-daemon stores the window state in `recent.json` on the same hostPath as the
+`capture.maxCoresPerPodPerHour` (default 3) is a per-pod sliding-window budget:
+
+```
+crash 1-3 in an hour   core + /proc snapshot + manifest
+crash 4-60             manifest only
+crash 61 and later     only logged and counted: no files, no crictl, no Event
+```
+
+The limit of 60 is fixed. It keeps a crash loop from filling the node's disk
+with manifests, also when no core can be kept. With a core budget above 60, the
+limit is that budget; `0` turns both limits off.
+
+The handler stores the window state in `recent.json` on the same hostPath as the
 handler config (`/run/coredrop`). The daemon keeps that
 state across its own restarts, upgrades and node drains: otherwise a
 crash-looping pod could evade its budget by forcing a daemon restart. Only

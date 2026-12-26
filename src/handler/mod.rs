@@ -6,7 +6,9 @@
 //! time-criticality):
 //!
 //! 1. Pre-reap snapshot - snapshot `/proc/<hostpid>` before the kernel
-//!    reaps the PID; must complete while the kernel waits.
+//!    reaps the PID; must complete while the kernel waits. A pod at its
+//!    capture limit (see [`ratelimit`]) skips this step, crictl and the spool:
+//!    the crash is only logged and counted.
 //! 2. Capture filter - drop a crash the filter (see [`crate::filter`]) does
 //!    not keep. A filter on namespace, pod, container or image runs the
 //!    crictl enrichment of step 5 here, before the drain.
@@ -138,8 +140,7 @@ impl Drop for KernelPipe {
 /// Where a capture's files go: the spool bundle and the object keys the
 /// daemon will upload them to. Only a capture with a kubernetes identity and
 /// a configured store has one.
-struct Target<'a> {
-    identity: &'a CgroupIdentity,
+struct Target {
     keys: ObjectKeys,
     bundle: Bundle,
 }
@@ -178,15 +179,28 @@ pub async fn run(
         Redactor::disabled()
     };
 
+    let identity = read_cgroup_identity(proc_root, args.host_pid);
+    let limiter = RateLimiter::new(&config.rate_state_path, config.max_cores_per_pod_per_hour);
+    // A pod in a crash loop can crash many times per second. Past the capture
+    // limit, do none of the work below, the filter's crictl included: such a
+    // crash counts as suppressed even when the filter would drop it.
+    let mut log_only = config.store_configured
+        && identity
+            .as_ref()
+            .is_some_and(|id| limiter.at_capture_limit(&id.pod_uid, args.timestamp));
+
     // Step 1: Pre-reap snapshot (must complete while kernel waits).
-    let snapshot = ProcSnapshot::capture(proc_root, args.host_pid, &redactor);
+    let snapshot = if log_only {
+        ProcSnapshot::default()
+    } else {
+        ProcSnapshot::capture(proc_root, args.host_pid, &redactor)
+    };
     info!(
         files = snapshot.files.len(),
         build_id = snapshot.build_id.as_deref().unwrap_or("<none>"),
         "pre-reap /proc snapshot captured"
     );
 
-    let identity = read_cgroup_identity(proc_root, args.host_pid);
     if identity.is_none() {
         warn!(
             host_pid = args.host_pid,
@@ -199,7 +213,7 @@ pub async fn run(
     // enrichment below does not run it a second time.
     let exe_path = args.exe.replace('!', "/");
     let early_info = match &identity {
-        Some(id) if config.filter.needs_crictl() => Some(
+        Some(id) if config.filter.needs_crictl() && !log_only => Some(
             crictl::inspect_with_timeout(
                 &id.container_id,
                 config,
@@ -209,7 +223,7 @@ pub async fn run(
         ),
         _ => None,
     };
-    let filtered = identity.is_some() && {
+    let filtered = identity.is_some() && !log_only && {
         let info = early_info.as_ref().and_then(Option::as_ref);
         let subject = Subject {
             namespace: info.and_then(|i| i.namespace.as_deref()),
@@ -229,17 +243,58 @@ pub async fn run(
     let cluster_name = config.cluster_name.as_deref();
     let spool = Spool::new(&config.spool_dir);
 
+    // Only a crash that would leave a bundle takes part in the rate limit.
+    let candidate = identity
+        .as_ref()
+        .filter(|_| config.store_configured && !filtered && !log_only);
+    // Set while this crash holds a core slot. A refund clears it, so a slot
+    // is never given back twice: a second refund would remove another crash's
+    // entry with the same timestamp.
+    let slot_held = std::cell::Cell::new(false);
+    let mut rate_suppressed = log_only;
+    if let Some(id) = candidate {
+        match limiter.check_and_record(&id.pod_uid, args.timestamp) {
+            RateDecision::Allowed => slot_held.set(true),
+            RateDecision::Suppressed { recent } => {
+                warn!(
+                    pod_uid = %id.pod_uid,
+                    recent,
+                    max_per_hour = config.max_cores_per_pod_per_hour,
+                    "per-pod core budget exhausted - discarding core and snapshot, keeping the manifest"
+                );
+                rate_suppressed = true;
+            }
+            RateDecision::LogOnly => {
+                rate_suppressed = true;
+                log_only = true;
+            }
+        }
+    }
+    if log_only {
+        warn!("per-pod capture limit reached; this crash is only logged and counted");
+    }
+    let refund = || {
+        if let Some(id) = &identity
+            && slot_held.replace(false)
+        {
+            limiter.refund(&id.pod_uid, args.timestamp);
+        }
+    };
+
+    // Below the free-space floor nothing is written, not even a manifest.
+    let disk_full =
+        candidate.is_some() && !log_only && !spool.above_free_floor(config.spool_min_free_percent);
+
     // A bundle needs an identity (for its object keys) and a store to go to.
     // When the bundle cannot be created the core is not read, and the
     // capture is reported as failed.
     let mut spool_error = None;
-    let target = match &identity {
-        Some(id) if config.store_configured && !filtered => {
+    let target = match candidate {
+        Some(id) if !log_only && !disk_full => {
             let name =
                 spool::bundle_name(args.timestamp, args.host_pid, &id.pod_uid, &id.container_id);
             match spool.create_bundle(&name) {
                 Ok(bundle) => Some(Target {
-                    identity: id,
                     keys: ObjectKeys::new(
                         cluster_name,
                         &id.pod_uid,
@@ -259,31 +314,6 @@ pub async fn run(
         _ => None,
     };
 
-    // Rate limit: consult only when a core would be kept.
-    let limiter = RateLimiter::new(&config.rate_state_path, config.max_cores_per_pod_per_hour);
-    // Set while this crash holds a rate-limit slot. A refund clears it, so a
-    // slot is never given back twice: a second refund would remove another
-    // crash's entry with the same timestamp.
-    let slot_held = std::cell::Cell::new(false);
-    let rate_suppressed = match &target {
-        Some(t) => match limiter.check_and_record(&t.identity.pod_uid, args.timestamp) {
-            RateDecision::Suppressed { recent } => {
-                warn!(
-                    pod_uid = %t.identity.pod_uid,
-                    recent,
-                    max_per_hour = config.max_cores_per_pod_per_hour,
-                    "per-pod core budget exhausted - discarding core and snapshot, keeping the manifest"
-                );
-                true
-            }
-            RateDecision::Allowed => {
-                slot_held.set(true);
-                false
-            }
-        },
-        None => false,
-    };
-
     // Spool quota: a core that cannot fit is dropped, and gives its budget
     // slot back - nothing was kept.
     let core_budget = match &target {
@@ -292,22 +322,16 @@ pub async fn run(
         }
         _ => 0,
     };
-    let spool_full = target.is_some() && !rate_suppressed && core_budget == 0;
+    let spool_full = !rate_suppressed && (disk_full || (target.is_some() && core_budget == 0));
     if spool_full {
         warn!(
             spool = %config.spool_dir.display(),
             max_bytes = config.spool_max_bytes,
             min_free_percent = config.spool_min_free_percent,
-            "spool is full - discarding core and snapshot, keeping the manifest"
+            keeps_manifest = !disk_full,
+            "spool is full - discarding core and snapshot"
         );
-    }
-    let refund = |pod_uid: &str| {
-        if slot_held.replace(false) {
-            limiter.refund(pod_uid, args.timestamp);
-        }
-    };
-    if spool_full && let Some(t) = &target {
-        refund(&t.identity.pod_uid);
+        refund();
     }
 
     // Step 3: Drain a kept core, then release the kernel's pipe. A core that
@@ -350,7 +374,7 @@ pub async fn run(
                 "core drain exceeded the deadline - dropping core, keeping snapshot + manifest"
             );
             remove_partial_core(&t.bundle).map(|()| {
-                refund(&t.identity.pod_uid);
+                refund();
                 CoreStats {
                     bytes,
                     ..CoreStats::default()
@@ -381,8 +405,8 @@ pub async fn run(
         Err(e) => {
             // Nothing was kept: give the budget slot back, or a transient
             // disk problem would exhaust the budget with zero cores kept.
+            refund();
             if let Some(t) = target {
-                refund(&t.identity.pod_uid);
                 t.bundle.discard();
             }
             // crictl ran only when the capture filter needed it; else only
@@ -444,8 +468,8 @@ pub async fn run(
     // time-critical), unless the capture filter already ran it.
     let container_info = match (early_info, &identity) {
         (Some(info), _) => info,
-        (None, Some(id)) => crictl::inspect(&id.container_id, config).await,
-        (None, None) => None,
+        (None, Some(id)) if !log_only => crictl::inspect(&id.container_id, config).await,
+        (None, _) => None,
     };
 
     // Step 6: Assemble manifest.
@@ -539,7 +563,7 @@ pub async fn run(
     // is deleted: the daemon must never upload part of a capture.
     if let Some(t) = target {
         if let Err(e) = commit_bundle(t.bundle, &manifest, &payload) {
-            refund(&t.identity.pod_uid);
+            refund();
             report(
                 config,
                 &CaptureEventPayload {

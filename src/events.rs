@@ -29,7 +29,8 @@ pub enum Outcome {
     Spooled,
     Uploaded,
     SuppressedRateLimit,
-    /// The spool had no room for the core; snapshot and manifest are spooled.
+    /// The spool had no room for the core. The manifest is spooled, unless the
+    /// disk is below its free-space floor.
     SpoolFull,
     /// The core did not drain before the deadline; snapshot and manifest are
     /// spooled.
@@ -54,20 +55,6 @@ impl Outcome {
         Outcome::NoStoreDiscard,
         Outcome::Failed,
     ];
-
-    /// Whether the handler left a spool bundle for this capture. The daemon
-    /// reports such a capture once the bundle is uploaded; every other
-    /// outcome is final when the handler reports it.
-    #[must_use]
-    pub fn has_bundle(self) -> bool {
-        matches!(
-            self,
-            Outcome::Spooled
-                | Outcome::SuppressedRateLimit
-                | Outcome::SpoolFull
-                | Outcome::CoreWriteTimeout
-        )
-    }
 
     /// The `kebab-case` wire/log representation of this outcome.
     #[must_use]
@@ -112,6 +99,8 @@ pub struct CaptureEventPayload {
     pub signal: i32,
     pub signal_name: Option<String>,
     pub outcome: Outcome,
+    /// The manifest's object key. Set only when the handler left a spool
+    /// bundle, which holds at least the manifest.
     pub manifest_key: Option<String>,
     /// Uncompressed core bytes the handler read from the kernel. A core past
     /// a size limit is not read to its end. `0` when
@@ -123,6 +112,16 @@ pub struct CaptureEventPayload {
     pub error: Option<String>,
     /// Crash timestamp, unix epoch seconds (the kernel's `%t` specifier).
     pub timestamp: i64,
+}
+
+impl CaptureEventPayload {
+    /// Whether the handler left a spool bundle for this capture. The daemon
+    /// reports such a capture once the bundle is uploaded; any other capture
+    /// is done when the handler reports it.
+    #[must_use]
+    pub fn has_bundle(&self) -> bool {
+        self.manifest_key.is_some()
+    }
 }
 
 /// Send one capture event datagram to the daemon. Best-effort: any failure is

@@ -460,8 +460,7 @@ async fn run_full_spool_drops_core_keeps_manifest_and_refunds_budget() {
     write_fixture_proc(tmp.path(), pid, POD_UID, CONTAINER_ID);
     let mut config = base_config(tmp.path());
     config.max_cores_per_pod_per_hour = 1;
-    // A 100% free-space floor can never be met.
-    config.spool_min_free_percent = 100;
+    fill_spool(&mut config);
 
     let core_in: &[u8] = b"core payload with no room";
     run(capture_args(pid, 11, TS), &config, core_in)
@@ -480,7 +479,7 @@ async fn run_full_spool_drops_core_keeps_manifest_and_refunds_budget() {
     assert_eq!(read_capture(&bundle).outcome, Outcome::SpoolFull);
 
     // The budget of 1 is still there once the spool has room.
-    config.spool_min_free_percent = 0;
+    config.spool_max_bytes = 0;
     let core_in: &[u8] = b"core payload with room";
     run(capture_args(pid, 11, TS + 10), &config, core_in)
         .await
@@ -490,6 +489,95 @@ async fn run_full_spool_drops_core_keeps_manifest_and_refunds_budget() {
         bundle.join(spool::CORE_FILE).exists(),
         "refunded budget must allow the core"
     );
+}
+
+/// Put a leftover bundle in the spool that uses up a cap of 1 byte.
+fn fill_spool(config: &mut HandlerConfig) {
+    let other = config.spool_dir.join("ready/1-1-other");
+    std::fs::create_dir_all(&other).unwrap();
+    std::fs::write(other.join(spool::CORE_FILE), b"x").unwrap();
+    config.spool_max_bytes = 1;
+}
+
+/// Below the free-space floor nothing is written, not even a manifest. The
+/// crash is still reported as `spool-full`, and gives its core slot back.
+#[tokio::test]
+async fn run_below_the_free_space_floor_writes_nothing() {
+    let _guard = common::SPAWN_LOCK.lock().await;
+    let pid = 4255;
+
+    let tmp = TempDir::new().unwrap();
+    write_fixture_proc(tmp.path(), pid, POD_UID, CONTAINER_ID);
+    let (listener, sock_path) = bind_events_listener(tmp.path());
+    let mut config = base_config(tmp.path());
+    config.event_socket_path = sock_path;
+    config.max_cores_per_pod_per_hour = 1;
+    // The spool exists, so its free space can be read.
+    std::fs::create_dir_all(&config.spool_dir).unwrap();
+    // A 100% free-space floor can never be met.
+    config.spool_min_free_percent = 100;
+
+    run_without_reading(capture_args(pid, 11, TS), &config)
+        .await
+        .unwrap();
+
+    assert!(bundle_names(&config.spool_dir.join("ready")).is_empty());
+    assert!(bundle_names(&config.spool_dir.join("incoming")).is_empty());
+    let event = recv_event(&listener);
+    assert_eq!(event.outcome, Outcome::SpoolFull);
+    assert!(
+        !event.has_bundle(),
+        "the daemon must not wait for an upload"
+    );
+
+    config.spool_min_free_percent = 0;
+    let core_in: &[u8] = b"core payload with room";
+    run(capture_args(pid, 11, TS + 10), &config, core_in)
+        .await
+        .unwrap();
+    let bundle = ready_bundle(&config, CONTAINER_ID, TS + 10, pid);
+    assert!(bundle.join(spool::CORE_FILE).exists(), "slot refunded");
+}
+
+/// A crash loop: past the capture limit a crash leaves no files and does not
+/// run crictl, also when no core is ever kept and every core slot is refunded.
+#[tokio::test]
+async fn run_past_the_capture_limit_only_reports_the_crash() {
+    let _guard = common::SPAWN_LOCK.lock().await;
+    let pid = 4256;
+    let limit = coredrop::handler::ratelimit::MAX_CAPTURES_PER_POD_PER_HOUR;
+    let past_limit = TS + i64::from(limit);
+
+    let tmp = TempDir::new().unwrap();
+    write_fixture_proc(tmp.path(), pid, POD_UID, CONTAINER_ID);
+    let mut config = base_config(tmp.path());
+    config.max_cores_per_pod_per_hour = 3;
+    config.crictl_path = Some(counting_crictl(tmp.path(), "default"));
+    fill_spool(&mut config);
+
+    for ts in TS..past_limit {
+        run_without_reading(capture_args(pid, 11, ts), &config)
+            .await
+            .unwrap();
+    }
+    let limit = limit as usize;
+    let ready = config.spool_dir.join("ready");
+    let bundles = bundle_names(&ready).len();
+    assert_eq!(bundles, limit + 1, "a manifest each, and the leftover");
+    assert_eq!(crictl_calls(tmp.path()), limit);
+
+    let (listener, sock_path) = bind_events_listener(tmp.path());
+    config.event_socket_path = sock_path;
+    run_without_reading(capture_args(pid, 11, past_limit), &config)
+        .await
+        .unwrap();
+
+    assert_eq!(bundle_names(&ready).len(), bundles, "no new bundle");
+    assert_eq!(crictl_calls(tmp.path()), limit, "crictl is not run");
+    let event = recv_event(&listener);
+    assert_eq!(event.outcome, Outcome::SuppressedRateLimit);
+    assert_eq!(event.pod_uid.as_deref(), Some(POD_UID));
+    assert!(!event.has_bundle());
 }
 
 /// Core write timeout: a stalled drain cannot hold the handler (and its
@@ -591,8 +679,7 @@ async fn run_spool_full_capture_does_not_read_the_core() {
     write_fixture_proc(tmp.path(), pid, POD_UID, CONTAINER_ID);
     let mut config = base_config(tmp.path());
     config.core_write_timeout_secs = 0;
-    // A 100% free-space floor can never be met.
-    config.spool_min_free_percent = 100;
+    fill_spool(&mut config);
 
     run_without_reading(capture_args(pid, 11, TS), &config)
         .await

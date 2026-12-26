@@ -55,9 +55,9 @@ corePattern:
 spool:
   # -- Host path of the spool. Use a directory for coredrop only: the handler creates `incoming/` and `ready/` in it, and `helm uninstall` deletes them.
   hostDir: "/var/lib/coredrop/spool"
-  # -- Cap on the spool's total size, as a Kubernetes quantity (`10Gi`, `500M`) or a byte count. Only core writes check it: a core that does not fit is dropped (with its snapshot) or truncated, and manifests are still written. `0` = no cap.
+  # -- Cap on the spool's total size, as a Kubernetes quantity (`10Gi`, `500M`) or a byte count. Only core writes check it: a core that does not fit is dropped (with its snapshot) or truncated, and its manifest is still written. `0` = no cap.
   maxSize: 10Gi
-  # -- Free-space floor of the spool's filesystem, in percent; below it cores are dropped.
+  # -- Free-space floor of the spool's filesystem, in percent; below it nothing is written, and crashes are only logged and reported.
   minFreePercent: 15
   # -- Age in seconds past which a capture that still fails to upload is deleted (7 days default); 0 = never.
   maxAgeSeconds: 604800
@@ -78,7 +78,7 @@ capture:
   clusterName: ""
   # -- Truncate stored cores at this size, as a Kubernetes quantity (`2Gi`, `500M`) or a byte count. `0` = no limit.
   maxCoreSize: 2Gi
-  # -- Per-pod core upload budget per hour; excess crashes keep the manifest only.
+  # -- Per-pod core upload budget per hour; further crashes keep only the manifest, and after 60 crashes in an hour they are only logged and counted. `0` = no limits.
   maxCoresPerPodPerHour: 3
   # -- Time limit in seconds for the handler to write a core into the spool; past it the core is dropped, and the snapshot and manifest are still spooled. `0` disables.
   coreWriteTimeoutSeconds: 60

@@ -168,7 +168,7 @@ pub async fn run(
         host_pid = args.host_pid,
         signal = args.signal,
         timestamp = args.timestamp,
-        exe = %args.exe,
+        exe = args.exe.as_str(),
         "capture handler invoked"
     );
 
@@ -235,7 +235,10 @@ pub async fn run(
         !config.filter.keeps(&subject)
     };
     if filtered {
-        info!(exe = %exe_path, "capture filter drops this crash; nothing will be spooled");
+        info!(
+            exe = exe_path.as_str(),
+            "capture filter drops this crash; nothing will be spooled"
+        );
     } else if matches!(early_info, Some(None)) {
         warn!("crictl identity unknown; capture filter keeps this crash");
     }

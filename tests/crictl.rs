@@ -85,6 +85,23 @@ async fn inspect_nonzero_exit_returns_none() {
     );
 }
 
+/// The handler's stdin is the kernel's core pipe. A crictl that inherits it
+/// could take bytes of the core.
+#[tokio::test]
+async fn inspect_does_not_give_crictl_the_handlers_stdin() {
+    let _guard = SPAWN_LOCK.lock().await;
+    let tmp = TempDir::new().unwrap();
+    let script = write_fake_crictl(
+        tmp.path(),
+        "#!/bin/sh\nprintf '{\"status\":{\"labels\":\
+         {\"io.kubernetes.pod.name\":\"%s\"}}}' \"$(readlink /proc/self/fd/0)\"\n",
+    );
+
+    let config = config_with_crictl(script.to_str().unwrap());
+    let info = crictl::inspect("any-id", &config).await.unwrap();
+    assert_eq!(info.pod_name.as_deref(), Some("/dev/null"));
+}
+
 /// Unparseable stdout degrades the same way a failed spawn does.
 #[tokio::test]
 async fn inspect_unparseable_output_returns_none() {

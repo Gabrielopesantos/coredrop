@@ -113,7 +113,8 @@ pub struct CaptureEventPayload {
     pub signal_name: Option<String>,
     pub outcome: Outcome,
     pub manifest_key: Option<String>,
-    /// Uncompressed core bytes the handler read from the kernel; `0` when
+    /// Uncompressed core bytes the handler read from the kernel. A core past
+    /// a size limit is not read to its end. `0` when
     /// the handler did not read the core (rate limit, filter, no store).
     pub core_bytes: u64,
     pub stored_bytes: Option<u64>,

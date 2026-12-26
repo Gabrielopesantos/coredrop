@@ -11,9 +11,9 @@
 //!    not keep. A filter on namespace, pod, container or image runs the
 //!    crictl enrichment of step 5 here, before the drain.
 //! 3. Core drain - stream stdin through zstd into the capture's spool bundle.
-//!    A core that is not kept is not read. Then release the kernel's pipe:
-//!    the kernel reaps the crashed process and frees its `core_pipe_limit`
-//!    slot.
+//!    A core that is not kept is not read, and a core that reaches a size
+//!    limit is not read further. Then release the kernel's pipe: the kernel
+//!    reaps the crashed process and frees its `core_pipe_limit` slot.
 //! 4. Proc snapshot - write the small tar into the bundle.
 //! 5. Crictl enrichment - best-effort: shell `crictl inspect` for
 //!    human-readable identity (namespace, pod name, container name, image,
@@ -29,6 +29,7 @@
 pub mod buildid;
 pub mod crictl;
 pub mod drain;
+mod elf;
 pub mod ratelimit;
 pub mod redact;
 pub mod snapshot;
@@ -494,7 +495,7 @@ pub async fn run(
             present: stored,
             object_key: target.as_ref().map(|t| t.keys.core()).filter(|_| stored),
             sha256: stats.sha256.clone(),
-            size_bytes: stored.then_some(stats.bytes),
+            size_bytes: stored.then(|| stats.full_size()),
             stored_bytes: stored.then_some(stats.stored_bytes),
             truncated: stats.truncated.is_some(),
             truncated_reason: stats.truncated,

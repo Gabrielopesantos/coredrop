@@ -2,13 +2,15 @@
 //! crash time so symbols can be resolved later against a symbol
 //! store/debuginfod. Never blocks capture - any parse difficulty yields `None`.
 //!
-//! We parse only what the build-id needs: the ELF header, the program headers,
-//! and the `PT_NOTE` segments. No section headers, no external ELF crate - a
+//! We parse only what the build-id needs: the headers (see
+//! `crate::handler::elf`) and the `PT_NOTE` segments. No external ELF crate - a
 //! crashed process's `/proc/<pid>/exe` is best-effort input, so the reader is
 //! small, bounds-checked, has no dependencies, and fails soft.
 
 use std::io::Read;
 use std::path::Path;
+
+use crate::handler::elf::{Header, read_u32};
 
 const NT_GNU_BUILD_ID: u32 = 3;
 const PT_NOTE: u32 = 4;
@@ -37,58 +39,16 @@ pub fn build_id_from_path(path: &Path) -> Option<String> {
 /// the bytes are not an ELF we can parse or carry no build-id note.
 #[must_use]
 pub fn build_id_from_bytes(elf: &[u8]) -> Option<String> {
-    if elf.len() < 64 || &elf[0..4] != b"\x7fELF" {
-        return None;
-    }
-    // is64 = is 64-bit
-    let is64 = match elf[4] {
-        1 => false,
-        2 => true,
-        _ => return None,
-    };
-    // le = little endian
-    let le = match elf[5] {
-        1 => true,
-        2 => false,
-        _ => return None,
-    };
-
-    // phoff = program header offset
-    // phentsize = program header entry size
-    // phnum = number of program headers
-    let (phoff, phentsize, phnum) = if is64 {
-        (
-            read_u64(elf, 0x20, le)?,
-            u64::from(read_u16(elf, 0x36, le)?),
-            u64::from(read_u16(elf, 0x38, le)?),
-        )
-    } else {
-        (
-            u64::from(read_u32(elf, 0x1C, le)?),
-            u64::from(read_u16(elf, 0x2A, le)?),
-            u64::from(read_u16(elf, 0x2C, le)?),
-        )
-    };
-
-    // i = program header index
-    for i in 0..phnum {
-        let off = usize::try_from(phoff.checked_add(i.checked_mul(phentsize)?)?).ok()?;
-        if read_u32(elf, off, le)? != PT_NOTE {
+    let header = Header::parse(elf)?;
+    for i in 0..header.phnum {
+        let segment = header.segment(elf, i)?;
+        if segment.kind != PT_NOTE {
             continue;
         }
-        let (p_offset, p_filesz) = if is64 {
-            (
-                usize::try_from(read_u64(elf, off.checked_add(8)?, le)?).ok()?,
-                usize::try_from(read_u64(elf, off.checked_add(32)?, le)?).ok()?,
-            )
-        } else {
-            (
-                read_u32(elf, off.checked_add(4)?, le)? as usize,
-                read_u32(elf, off.checked_add(16)?, le)? as usize,
-            )
-        };
-        let notes = elf.get(p_offset..p_offset.checked_add(p_filesz)?)?;
-        if let Some(id) = scan_notes(notes, le) {
+        let start = usize::try_from(segment.offset).ok()?;
+        let len = usize::try_from(segment.file_size).ok()?;
+        let notes = elf.get(start..start.checked_add(len)?)?;
+        if let Some(id) = scan_notes(notes, header.little_endian) {
             return Some(id);
         }
     }
@@ -116,33 +76,6 @@ fn scan_notes(notes: &[u8], le: bool) -> Option<String> {
         pos = desc_start.checked_add(descsz.checked_add(3)? & !3)?;
     }
     None
-}
-
-fn read_u16(b: &[u8], o: usize, le: bool) -> Option<u16> {
-    let s: [u8; 2] = b.get(o..o.checked_add(2)?)?.try_into().ok()?;
-    Some(if le {
-        u16::from_le_bytes(s)
-    } else {
-        u16::from_be_bytes(s)
-    })
-}
-
-fn read_u32(b: &[u8], o: usize, le: bool) -> Option<u32> {
-    let s: [u8; 4] = b.get(o..o.checked_add(4)?)?.try_into().ok()?;
-    Some(if le {
-        u32::from_le_bytes(s)
-    } else {
-        u32::from_be_bytes(s)
-    })
-}
-
-fn read_u64(b: &[u8], o: usize, le: bool) -> Option<u64> {
-    let s: [u8; 8] = b.get(o..o.checked_add(8)?)?.try_into().ok()?;
-    Some(if le {
-        u64::from_le_bytes(s)
-    } else {
-        u64::from_be_bytes(s)
-    })
 }
 
 /// `bytes` as lowercase hex.

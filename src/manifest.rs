@@ -62,6 +62,9 @@ pub enum TruncatedReason {
     SpoolFull,
     /// The core stream failed during the dump.
     StreamError,
+    /// The kernel stopped the dump early, for example because the process got
+    /// SIGKILL when its pod was deleted.
+    Interrupted,
 }
 
 /// Reference to the captured core object.
@@ -73,7 +76,9 @@ pub struct CoreRef {
     pub present: bool,
     pub object_key: Option<String>,
     pub sha256: Option<String>,
-    /// Uncompressed size in bytes.
+    /// Full uncompressed size of the core in bytes, also when the stored core
+    /// is truncated. The core's ELF headers give it; when they do not, it is
+    /// the number of bytes read.
     pub size_bytes: Option<u64>,
     /// Compressed size in bytes (what's stored in the object store).
     pub stored_bytes: Option<u64>,

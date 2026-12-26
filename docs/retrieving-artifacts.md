@@ -35,5 +35,18 @@ az storage blob download --container-name crash-artifacts \
 
 ## Debugging the core
 
+Check `core.truncated` in the manifest first. `core.truncated_reason` says why
+the core is incomplete:
+
+| Reason | Meaning |
+| --- | --- |
+| `size_cap` | The core is larger than `capture.maxCoreSize` |
+| `spool_full` | The spool filled up while the core was written |
+| `interrupted` | The kernel stopped the dump early, for example because the pod was deleted during the dump |
+| `stream_error` | Reading the core failed |
+
+`core.size_bytes` is the full size of the core, also when it is truncated. gdb
+can open a truncated core, but some memory is missing.
+
 Run `zstd -d core.zst`, then `gdb <binary> core`. Match the manifest's
 `build_id` against your symbol store.

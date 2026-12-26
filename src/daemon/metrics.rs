@@ -147,7 +147,7 @@ impl Metrics {
         let cores_truncated: Counter = register(
             &mut registry,
             "cores_truncated",
-            "Done captures whose stored core is truncated (size cap, full spool or stream error)",
+            "Done captures whose stored core is truncated (size cap, full spool, interrupted dump or stream error)",
         );
         let core_pattern_installed: Gauge = register(
             &mut registry,

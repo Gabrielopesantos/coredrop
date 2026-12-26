@@ -335,6 +335,44 @@ async fn run_size_cap_truncates_stored_core() {
     );
 }
 
+/// A core whose ELF headers declare more bytes than arrive: the kernel stopped
+/// the dump. The manifest says so and records the declared size.
+#[tokio::test]
+async fn run_marks_an_interrupted_dump_as_truncated() {
+    let _guard = common::SPAWN_LOCK.lock().await;
+    let pid = 4244;
+    // A 64-bit core header with one segment that ends at 1 MiB.
+    let mut core = vec![0u8; 8192];
+    core[..7].copy_from_slice(b"\x7fELF\x02\x01\x01");
+    core[0x10] = 4; // ET_CORE
+    core[0x20] = 64; // e_phoff
+    core[0x36] = 56; // e_phentsize
+    core[0x38] = 1; // e_phnum
+    core[64 + 8..64 + 16].copy_from_slice(&4096u64.to_le_bytes());
+    core[64 + 32..64 + 40].copy_from_slice(&((1u64 << 20) - 4096).to_le_bytes());
+
+    let tmp = TempDir::new().unwrap();
+    write_fixture_proc(tmp.path(), pid, POD_UID, CONTAINER_ID);
+    let config = base_config(tmp.path());
+    run(capture_args(pid, 11, TS), &config, core.as_slice())
+        .await
+        .unwrap();
+
+    let bundle = ready_bundle(&config, CONTAINER_ID, TS, pid);
+    let manifest = read_manifest(&bundle);
+    assert!(manifest.core.present, "the partial core is kept");
+    assert!(manifest.core.truncated);
+    assert_eq!(
+        manifest.core.truncated_reason,
+        Some(coredrop::manifest::TruncatedReason::Interrupted)
+    );
+    assert_eq!(manifest.core.size_bytes, Some(1 << 20));
+    let capture = read_capture(&bundle);
+    assert_eq!(capture.outcome, Outcome::Spooled);
+    assert!(capture.truncated);
+    assert_eq!(capture.core_bytes, 8192, "the bytes read");
+}
+
 /// Rate limit: with a budget of 1, the second crash gets no core and no proc
 /// snapshot, only a manifest marked `rate_limit`.
 #[tokio::test]

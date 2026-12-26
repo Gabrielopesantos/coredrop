@@ -83,7 +83,8 @@ Defaults are in [docs/configuration.md](docs/configuration.md).
   credentials). `capture.redact: false` (`--redact=false`) opts out. Cores themselves are secret-bearing
   regardless; treat the bucket accordingly.
 - **Size cap** - stored core bytes are capped per crash; the rest of the
-  stream is drained but not stored. The manifest records `truncated`.
+  core is not read, so the crashed process exits sooner. The manifest records
+  `truncated` and the full size.
 - **Spool quota** - the spool has a size cap and a free-space floor. A core
   that does not fit is dropped (with its snapshot) or truncated; its manifest
   is still written (see the [chart README](charts/coredrop/README.md#spool)).

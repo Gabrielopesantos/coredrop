@@ -20,7 +20,7 @@ use std::os::unix::fs::OpenOptionsExt;
 use std::path::PathBuf;
 use std::time::Duration;
 
-use anyhow::{Context, Result, anyhow};
+use anyhow::{Context, Result};
 use sha2::{Digest, Sha256};
 use tokio::io::{AsyncRead, AsyncReadExt};
 use tokio::sync::{mpsc, oneshot};
@@ -75,7 +75,7 @@ impl CoreStats {
     }
 }
 
-/// The drain passed its deadline before the core stream ended.
+/// The drain timed out after opening the core file.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CoreWriteTimeout {
     /// Bytes drained before the deadline.
@@ -131,7 +131,7 @@ impl CoreDrain {
     /// # Errors
     ///
     /// [`CoreWriteTimeout`] when `deadline` passes before the core is stored,
-    /// and otherwise only when the core file cannot be created or written.
+    /// An open timeout fails the capture because the file may still appear.
     pub async fn drain_core<R>(
         &self,
         reader: &mut R,
@@ -141,34 +141,46 @@ impl CoreDrain {
         R: AsyncRead + Unpin + ?Sized,
     {
         let deadline_at = deadline.map(|d| Instant::now() + d);
-        // The caller syncs the file once it has released the core pipe: a
-        // slow fsync must not hold the kernel's `core_pipe_limit` slot.
-        let file = std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .open(&self.path)
-            .with_context(|| format!("creating {}", self.path.display()))?;
         let (full_tx, full_rx) = mpsc::channel(CHUNKS);
         let (empty_tx, mut empty_rx) = mpsc::unbounded_channel();
         for _ in 0..CHUNKS {
             let _ = empty_tx.send(vec![0u8; CHUNK_BYTES]);
         }
-        let mut writer = CoreWriter::new(file, self.max_stored_bytes, self.budget.clone())
-            .context("starting the zstd stream")?;
+        let (started_tx, started_rx) = oneshot::channel();
         let (done_tx, done_rx) = oneshot::channel();
-        // Not `spawn_blocking`: the runtime waits for such a task when it
-        // stops, so a hung disk would keep the handler alive.
+        let path = self.path.clone();
+        let max_stored_bytes = self.max_stored_bytes;
+        let budget = self.budget.clone();
+        // Keep blocking disk operations off the runtime, including open.
         std::thread::Builder::new()
             .name("core-writer".into())
             .spawn(move || {
-                let _ = done_tx.send(
-                    writer
-                        .run(full_rx, &empty_tx)
-                        .and_then(|()| writer.finish()),
-                );
+                let opened = std::fs::OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .mode(0o600)
+                    .open(path)
+                    .and_then(|file| CoreWriter::new(file, max_stored_bytes, budget));
+                match opened {
+                    Ok(writer) => {
+                        if started_tx.send(Ok(())).is_ok() {
+                            let _ = done_tx.send(writer.run(full_rx, &empty_tx));
+                        }
+                    }
+                    Err(error) => {
+                        let _ = started_tx.send(Err(error));
+                    }
+                }
             })
             .context("starting the core writer thread")?;
+
+        // A late open could create a file after cleanup. Fail the capture so
+        // the handler discards the directory instead of committing it.
+        race(started_rx, deadline_at)
+            .await
+            .context("core drain exceeded the deadline while opening the core")?
+            .context("the core writer failed during startup")?
+            .with_context(|| format!("creating {}", self.path.display()))?;
 
         let read = read_core(
             reader,
@@ -178,25 +190,28 @@ impl CoreDrain {
             full_tx,
         )
         .await?;
-        let Ok(stored) = race(done_rx, deadline_at).await else {
-            warn!(
-                drained = read.bytes,
-                "core drain exceeded the deadline while writing"
-            );
-            return Err(CoreWriteTimeout { bytes: read.bytes }.into());
-        };
-        let stored = stored
-            .map_err(|_| anyhow!("the core writer thread failed"))?
+        let stored = race(done_rx, deadline_at)
+            .await
+            .map_err(|_| timeout(read.bytes, "writing"))?
+            .context("the core writer thread failed")?
             .context("writing the core")?;
-        Ok(CoreStats {
-            bytes: read.bytes,
-            declared_bytes: read.declared_bytes,
-            stored_bytes: stored.bytes,
-            sha256: Some(stored.sha256),
-            // The writer's reason comes first: it stopped the reader.
-            truncated: stored.truncated.or(read.truncated),
-        })
+        Ok(read.into_stats(stored, reader).await)
     }
+}
+
+fn timeout(bytes: u64, what: &str) -> CoreWriteTimeout {
+    warn!(
+        drained = bytes,
+        "core drain exceeded the deadline while {what}"
+    );
+    CoreWriteTimeout { bytes }
+}
+
+fn read_limit(cap: u64, drained: u64, capacity: usize) -> usize {
+    let remaining = cap.saturating_sub(drained).max(1);
+    usize::try_from(remaining)
+        .unwrap_or(usize::MAX)
+        .min(capacity)
 }
 
 /// Put `deadline_at` on one await.
@@ -210,11 +225,59 @@ async fn race<T>(
     }
 }
 
-/// What the reader saw of a core.
+enum ReadEnd {
+    Eof,
+    Truncated(TruncatedReason),
+    WriterStopped,
+}
+
 struct ReadCore {
     bytes: u64,
     declared_bytes: Option<u64>,
-    truncated: Option<TruncatedReason>,
+    end: ReadEnd,
+}
+
+impl ReadCore {
+    async fn into_stats<R: AsyncRead + Unpin + ?Sized>(
+        mut self,
+        stored: StoredCore,
+        reader: &mut R,
+    ) -> CoreStats {
+        let truncated = if self.bytes > stored.input_bytes && stored.full {
+            Some(TruncatedReason::SpoolFull)
+        } else {
+            match self.end {
+                ReadEnd::Eof => None,
+                ReadEnd::Truncated(reason) => Some(reason),
+                ReadEnd::WriterStopped if self.declared_bytes == Some(self.bytes) => None,
+                ReadEnd::WriterStopped if self.declared_bytes.is_none() => {
+                    // A complete stream can end exactly at the budget. Check
+                    // for EOF once, without waiting on a stalled pipe.
+                    let mut byte = [0];
+                    tokio::select! {
+                        biased;
+                        result = reader.read(&mut byte) => match result {
+                            Ok(0) => None,
+                            Ok(_) => {
+                                self.bytes += 1;
+                                Some(TruncatedReason::SpoolFull)
+                            }
+                            Err(_) => Some(TruncatedReason::StreamError),
+                        },
+                        () = std::future::ready(()) => Some(TruncatedReason::SpoolFull),
+                    }
+                }
+                ReadEnd::WriterStopped => Some(TruncatedReason::SpoolFull),
+            }
+        };
+        CoreStats {
+            bytes: self.bytes,
+            declared_bytes: self.declared_bytes,
+            stored_bytes: stored.bytes,
+            sha256: stored.sha256,
+            truncated,
+        }
+    }
 }
 
 /// Read `core` into chunks from `empty` and send them to `full`, until EOF,
@@ -239,94 +302,73 @@ where
     };
     let mut probe = CoreSizeProbe::default();
     let mut drained = 0u64;
-    let timed_out = |bytes: u64, what: &str| {
-        warn!(
-            drained = bytes,
-            "core drain exceeded the deadline while {what}"
-        );
-        anyhow::Error::from(CoreWriteTimeout { bytes })
-    };
-    let truncated = loop {
-        let mut chunk = match race(empty.recv(), deadline_at).await {
-            Ok(Some(chunk)) => chunk,
-            // The writer stopped: a full spool or a write error.
-            Ok(None) => break None,
-            Err(_elapsed) => return Err(timed_out(drained, "writing")),
+    let end = loop {
+        let Some(mut chunk) = race(empty.recv(), deadline_at)
+            .await
+            .map_err(|_| timeout(drained, "writing"))?
+        else {
+            break ReadEnd::WriterStopped;
         };
         let mut len = 0;
-        let mut end = None;
-        while len < CHUNK_BYTES && end.is_none() {
-            let n = match race(core.read(&mut chunk[len..]), deadline_at).await {
-                Ok(Ok(0)) => {
-                    end = Some(if probe.is_cut_off(drained) {
-                        warn!(
-                            drained,
-                            declared = probe.size(),
-                            "core stream ended early - finalizing partial core as truncated"
-                        );
-                        Some(TruncatedReason::Interrupted)
-                    } else {
-                        None
-                    });
-                    0
+        let end = loop {
+            let limit = read_limit(cap, drained, CHUNK_BYTES - len);
+            let result = tokio::select! {
+                biased;
+                () = full.closed() => break Some(ReadEnd::WriterStopped),
+                result = race(core.read(&mut chunk[len..len + limit]), deadline_at) => {
+                    result.map_err(|_| timeout(drained, "reading"))?
                 }
-                Ok(Ok(n)) => n,
-                Ok(Err(e)) => {
-                    warn!(error = %e, drained, "core stream read error - finalizing partial core as truncated");
-                    end = Some(Some(TruncatedReason::StreamError));
-                    0
+            };
+            let n = match result {
+                Ok(0) if probe.is_cut_off(drained) => {
+                    break Some(ReadEnd::Truncated(TruncatedReason::Interrupted));
                 }
-                Err(_elapsed) => return Err(timed_out(drained, "reading")),
+                Ok(0) => break Some(ReadEnd::Eof),
+                Ok(n) => n,
+                Err(error) => {
+                    warn!(%error, drained, "core stream read error - keeping the partial core");
+                    break Some(ReadEnd::Truncated(TruncatedReason::StreamError));
+                }
             };
             probe.push(&chunk[len..len + n]);
             drained += n as u64;
-            len += n;
             if drained > cap {
-                warn!(cap, "core exceeds size cap - storing first {cap} bytes");
-                // The bytes past the cap are all from this read, so this
-                // fits a usize and is at most `len`.
-                len -= usize::try_from(drained - cap).unwrap_or(len);
-                end = Some(Some(TruncatedReason::SizeCap));
-            } else if drained == cap && probe.is_cut_off(drained) {
-                // The declared size tells that more follows. Do not wait for
-                // it: the dump can stall.
-                warn!(cap, "core exceeds size cap - storing first {cap} bytes");
-                end = Some(Some(TruncatedReason::SizeCap));
+                break Some(ReadEnd::Truncated(TruncatedReason::SizeCap));
             }
-        }
+            len += n;
+            if drained == cap && probe.is_cut_off(drained) {
+                break Some(ReadEnd::Truncated(TruncatedReason::SizeCap));
+            }
+            if len == CHUNK_BYTES {
+                break None;
+            }
+        };
         chunk.truncate(len);
-        // There are as many slots as chunks, so this never waits.
         if len > 0 && full.send(chunk).await.is_err() {
-            break None;
+            break ReadEnd::WriterStopped;
         }
-        if let Some(truncated) = end {
-            break truncated;
+        if let Some(end) = end {
+            break end;
         }
     };
     Ok(ReadCore {
         bytes: drained,
         declared_bytes: probe.size(),
-        truncated,
+        end,
     })
 }
 
-/// What the writer stored of a core.
 struct StoredCore {
+    input_bytes: u64,
     bytes: u64,
-    sha256: String,
-    truncated: Option<TruncatedReason>,
+    sha256: Option<String>,
+    full: bool,
 }
 
-/// Compresses, hashes and writes chunks of a core, on its own thread.
 struct CoreWriter {
-    /// `None` once finished.
-    encoder: Option<zstd::stream::write::Encoder<'static, HashingWriter>>,
+    encoder: zstd::stream::write::Encoder<'static, HashingWriter>,
     max_stored_bytes: u64,
     budget: Option<SpoolBudget>,
-    /// Stored bytes at the last check of `budget`.
-    checked_at: u64,
-    full: bool,
-    truncated: Option<TruncatedReason>,
 }
 
 impl CoreWriter {
@@ -341,76 +383,62 @@ impl CoreWriter {
             bytes: 0,
         };
         Ok(Self {
-            encoder: Some(zstd::stream::write::Encoder::new(sink, ZSTD_LEVEL)?),
+            encoder: zstd::stream::write::Encoder::new(sink, ZSTD_LEVEL)?,
             max_stored_bytes,
             budget,
-            checked_at: 0,
-            full: false,
-            truncated: None,
         })
     }
 
-    /// Store the chunks from `full` and give them back through `empty`, until
-    /// the reader is done or the spool is full.
     fn run(
-        &mut self,
+        mut self,
         mut full: mpsc::Receiver<Vec<u8>>,
         empty: &mpsc::UnboundedSender<Vec<u8>>,
-    ) -> std::io::Result<()> {
+    ) -> std::io::Result<StoredCore> {
+        let mut input_bytes = 0;
+        let mut exhausted = false;
         while let Some(mut chunk) = full.blocking_recv() {
-            // Checked only when more of the core arrives: a core that ends
-            // exactly at the limit is complete.
-            if self.full {
-                self.truncated = Some(TruncatedReason::SpoolFull);
-                return Ok(());
+            let stored = self.encoder.get_ref().bytes;
+            let mut room = self.max_stored_bytes.saturating_sub(stored);
+            if let Some(budget) = &self.budget
+                && room != u64::MAX
+            {
+                room = room.min(budget.reserve(&self.encoder.get_ref().file, stored)?);
             }
-            self.store(&chunk)?;
+            if room == 0 {
+                exhausted = true;
+                break;
+            }
+            self.encoder.write_all(&chunk)?;
+            input_bytes += chunk.len() as u64;
+            if self.max_stored_bytes != u64::MAX {
+                self.encoder.flush()?;
+                if self.encoder.get_ref().bytes - stored >= room {
+                    exhausted = true;
+                    break;
+                }
+            }
             chunk.resize(CHUNK_BYTES, 0);
             let _ = empty.send(chunk);
         }
-        Ok(())
-    }
-
-    fn store(&mut self, chunk: &[u8]) -> std::io::Result<()> {
-        let Some(encoder) = &mut self.encoder else {
-            return Ok(());
-        };
-        encoder.write_all(chunk)?;
-        if self.max_stored_bytes == u64::MAX {
-            return Ok(());
+        // Wake a pending read before finalization, even if the disk stalls.
+        drop(full);
+        if exhausted && input_bytes == 0 {
+            return Ok(StoredCore {
+                input_bytes,
+                bytes: 0,
+                sha256: None,
+                full: true,
+            });
         }
-        // The flush puts the stored bytes on disk, so the spool's usage
-        // includes them.
-        encoder.flush()?;
-        let stored = encoder.get_ref().bytes;
-        if stored >= self.max_stored_bytes {
-            warn!(
-                max_stored_bytes = self.max_stored_bytes,
-                "spool budget used up - keeping the core so far"
-            );
-            self.full = true;
-        } else if let Some(budget) = &self.budget
-            && stored - self.checked_at >= budget.recheck_every
-        {
-            self.checked_at = stored;
-            if !budget.has_room() {
-                warn!(stored, "spool is full - keeping the core so far");
-                self.full = true;
-            }
+        let sink = self.encoder.finish()?;
+        if self.budget.is_some() && self.max_stored_bytes != u64::MAX {
+            sink.file.set_len(sink.bytes)?;
         }
-        Ok(())
-    }
-
-    fn finish(&mut self) -> std::io::Result<StoredCore> {
-        let encoder = self
-            .encoder
-            .take()
-            .ok_or_else(|| std::io::Error::other("the zstd stream is finished already"))?;
-        let sink = encoder.finish()?;
         Ok(StoredCore {
+            input_bytes,
             bytes: sink.bytes,
-            sha256: hex(&sink.hasher.finalize()),
-            truncated: self.truncated,
+            sha256: Some(hex(&sink.hasher.finalize())),
+            full: exhausted,
         })
     }
 }
@@ -575,6 +603,20 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_cap_inside_the_headers_has_a_stable_lower_bound() {
+        let core = synthetic_core(4_000_000);
+        for split in [64, 4096] {
+            let (_dir, _spool, bundle) = bundle();
+            let mut reader = (&core[..split]).chain(&core[split..]);
+            let stats = drain(&bundle, &mut reader, 64, u64::MAX, None)
+                .await
+                .unwrap();
+            assert_eq!(stats.full_size(), 64);
+            assert_eq!(stats.truncated, Some(TruncatedReason::SizeCap));
+        }
+    }
+
+    #[tokio::test]
     async fn a_stall_at_exactly_the_cap_keeps_the_core() {
         let core = synthetic_core(4 << 20);
         let (_dir, _spool, bundle) = bundle();
@@ -632,43 +674,116 @@ mod tests {
         assert_eq!(prefix, &core[..prefix.len()], "stored core is a prefix");
     }
 
-    /// Two captures start with the same budget, from the same spool usage.
-    /// The recheck during the write counts each other's bytes, so together
-    /// they stay near the cap instead of each filling it.
+    /// All four handlers see the same initial headroom. The real reservation
+    /// path must limit their combined writes, including the final chunk.
     #[tokio::test]
     async fn concurrent_drains_share_the_spool_cap() {
         const MAX: u64 = 4 * 1024 * 1024;
         let core = incompressible(12 * 1024 * 1024);
         let dir = TempDir::new().unwrap();
         let spool = Spool::new(dir.path().join("spool"));
-        let a = spool.create_bundle("1-1-pod-a").unwrap();
-        let b = spool.create_bundle("1-2-pod-b").unwrap();
-        let budget = spool.core_budget(MAX, 0);
-        assert_eq!(budget, MAX);
-        let drain_for = |bundle: &Bundle| {
-            let mut spool_budget = SpoolBudget::new(spool.clone(), MAX, 0);
-            spool_budget.recheck_every = 0;
-            CoreDrain::new(bundle.path(CORE_FILE), 0, budget, Some(spool_budget))
-        };
-        let (drain_a, drain_b) = (drain_for(&a), drain_for(&b));
-
-        let (mut reader_a, mut reader_b): (&[u8], &[u8]) = (&core, &core);
-        let (stats_a, stats_b) = tokio::join!(
-            drain_a.drain_core(&mut reader_a, None),
-            drain_b.drain_core(&mut reader_b, None),
-        );
-        let (stats_a, stats_b) = (stats_a.unwrap(), stats_b.unwrap());
-
-        for stats in [&stats_a, &stats_b] {
+        let drains = (0..4)
+            .map(|id| {
+                let bundle = spool.create_bundle(&format!("1-{id}-pod-a")).unwrap();
+                let budget = spool.core_budget(MAX, 0);
+                assert_eq!(budget, MAX);
+                CoreDrain::new(
+                    bundle.path(CORE_FILE),
+                    0,
+                    budget,
+                    Some(SpoolBudget::new(spool.clone(), MAX, 0)),
+                )
+            })
+            .collect::<Vec<_>>();
+        let results = futures_util::future::join_all(drains.iter().map(|drain| {
+            let mut reader = core.as_slice();
+            async move { drain.drain_core(&mut reader, None).await.unwrap() }
+        }))
+        .await;
+        for stats in &results {
             assert_eq!(stats.truncated, Some(TruncatedReason::SpoolFull));
         }
-        // Each capture can pass the cap by about one chunk before its check.
-        let slack = 2 * 2 * CHUNK_BYTES as u64;
+        assert_eq!(
+            spool.usage_bytes(),
+            results.iter().map(|s| s.stored_bytes).sum::<u64>()
+        );
+        let slack = 1024 * 1024 + 16 * 1024;
         assert!(
             spool.usage_bytes() <= MAX + slack,
             "spool holds {} bytes, cap {MAX}",
             spool.usage_bytes()
         );
+    }
+
+    #[tokio::test]
+    async fn a_stalled_pipe_keeps_the_prefix_after_the_spool_fills() {
+        let core = synthetic_core(4 * CHUNK_BYTES);
+        for sent in [CHUNK_BYTES, CHUNK_BYTES + 1, 2 * CHUNK_BYTES] {
+            for deadline in [None, Some(Duration::from_secs(5))] {
+                let (_dir, _spool, bundle) = bundle();
+                let mut reader = (&core[..sent]).chain(StallReader);
+                let stats = tokio::time::timeout(
+                    Duration::from_secs(2),
+                    drain(&bundle, &mut reader, 0, 1, deadline),
+                )
+                .await
+                .unwrap()
+                .unwrap();
+                assert_eq!(stats.truncated, Some(TruncatedReason::SpoolFull));
+                let stored = std::fs::read(bundle.path(CORE_FILE)).unwrap();
+                assert_eq!(unzstd(&stored).await, &core[..CHUNK_BYTES]);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_shared_budget_exhausted_during_the_drain_stops_a_stalled_pipe() {
+        let (_dir, spool, bundle) = bundle();
+        let budget = SpoolBudget::new(spool.clone(), 1024, 0);
+        let core = incompressible(CHUNK_BYTES);
+        let mut reader = core.as_slice().chain(StallReader);
+        let drain = CoreDrain::new(
+            bundle.path(CORE_FILE),
+            0,
+            4 * CHUNK_BYTES as u64,
+            Some(budget),
+        );
+        let stats =
+            tokio::time::timeout(Duration::from_secs(2), drain.drain_core(&mut reader, None))
+                .await
+                .unwrap()
+                .unwrap();
+        assert_eq!(stats.truncated, Some(TruncatedReason::SpoolFull));
+        assert_eq!(stats.stored_bytes, spool.usage_bytes());
+    }
+
+    #[tokio::test]
+    async fn a_writer_error_interrupts_a_pending_read() {
+        let (dir, _spool, bundle) = bundle();
+        let missing = Spool::new(dir.path().join("missing"));
+        let budget = SpoolBudget::new(missing, 1, 0);
+        let drain = CoreDrain::new(bundle.path(CORE_FILE), 0, 1, Some(budget));
+        let core = vec![0; CHUNK_BYTES];
+        let mut reader = core.as_slice().chain(StallReader);
+        let err = tokio::time::timeout(Duration::from_secs(2), drain.drain_core(&mut reader, None))
+            .await
+            .unwrap()
+            .unwrap_err();
+        assert_eq!(
+            err.downcast_ref::<std::io::Error>().unwrap().kind(),
+            io::ErrorKind::NotFound
+        );
+    }
+
+    #[tokio::test]
+    async fn an_exact_spool_fit_is_complete() {
+        for core in [synthetic_core(CHUNK_BYTES), vec![0; CHUNK_BYTES]] {
+            let (_dir, _spool, bundle) = bundle();
+            let mut reader = core.as_slice();
+            let stats = drain(&bundle, &mut reader, 0, 1, None).await.unwrap();
+            assert_eq!(stats.truncated, None);
+            assert_eq!(stats.bytes, CHUNK_BYTES as u64);
+        }
     }
 
     #[tokio::test]

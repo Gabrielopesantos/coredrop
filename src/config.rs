@@ -164,8 +164,8 @@ pub struct HandlerConfig {
     /// crashes still get a manifest, but no core and no proc snapshot.
     pub max_cores_per_pod_per_hour: u32,
     /// Deadline in seconds for draining the core into the spool; `0` = no
-    /// deadline. On expiry the handler drops the core, spools the snapshot and
-    /// the manifest and exits, freeing its `core_pipe_limit` slot instead of letting a hung disk hold it.
+    /// deadline. A timeout during open fails the capture. A later timeout
+    /// drops the core and releases the pipe before the handler spools metadata.
     pub core_write_timeout_secs: u64,
     /// Timeout in seconds for `crictl inspect` in the handler; `0` = no timeout.
     /// crictl runs after the handler releases the core pipe, so this only

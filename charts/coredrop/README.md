@@ -218,8 +218,10 @@ daemon --> uploads ready/ (upload.concurrency at a time) --> deletes the capture
   even the manifest. In both cases the pod gets a `CoreDumpSpoolFull` Event.
   When the spool fills while a core is written, the core is kept up to that
   point, marked `truncated_reason: spool_full`, and uploaded as usual. The
-  handler checks the spool again while it writes a core, so concurrent crashes
-  count against the cap; each one can pass it by a few MiB.
+  handlers reserve space for each chunk under a shared lock. The last chunk
+  can exceed the remaining quota by about 1 MiB. Metadata also uses space.
+  The handler checks the free-space floor again before writing the snapshot
+  and manifest and discards the bundle if the floor has been reached.
 - **Retries.** A capture that fails to upload stays in the spool and is retried
   with exponential backoff (10s, doubling, up to 10 minutes). Past
   `spool.maxAgeSeconds` it is deleted and logged as `outcome="failed"`.

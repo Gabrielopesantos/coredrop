@@ -292,7 +292,7 @@ pub async fn run(
     // When the bundle cannot be created the core is not read, and the
     // capture is reported as failed.
     let mut spool_error = None;
-    let target = match candidate {
+    let mut target = match candidate {
         Some(id) if !log_only && !disk_full => {
             let name =
                 spool::bundle_name(args.timestamp, args.host_pid, &id.pod_uid, &id.container_id);
@@ -325,7 +325,7 @@ pub async fn run(
         }
         _ => 0,
     };
-    let spool_full = !rate_suppressed && (disk_full || (target.is_some() && core_budget == 0));
+    let mut spool_full = disk_full || (!rate_suppressed && target.is_some() && core_budget == 0);
     if spool_full {
         warn!(
             spool = %config.spool_dir.display(),
@@ -396,6 +396,17 @@ pub async fn run(
     // fsync the stored core only now: the pipe is released, so a slow fsync
     // does not hold the kernel's `core_pipe_limit` slot.
     let drained = drained.and_then(|stats| match &target {
+        Some(t)
+            if stats.sha256.is_none()
+                && stats.truncated == Some(crate::manifest::TruncatedReason::SpoolFull) =>
+        {
+            spool_full = true;
+            refund();
+            remove_partial_core(&t.bundle).map(|()| CoreStats {
+                bytes: stats.bytes,
+                ..CoreStats::default()
+            })
+        }
         Some(t) if stats.sha256.is_some() => t
             .bundle
             .sync_file(spool::CORE_FILE)
@@ -430,7 +441,19 @@ pub async fn run(
             return Err(e);
         }
     };
-    let stored = stats.sha256.is_some();
+    // A concurrent capture may have used the last free space since admission.
+    // Recheck before writing the snapshot and again after crictl enrichment.
+    let check_floor = |target: &mut Option<Target>, spool_full: &mut bool| {
+        if target.is_some() && !spool.above_free_floor(config.spool_min_free_percent) {
+            if let Some(t) = target.take() {
+                t.bundle.discard();
+            }
+            refund();
+            *spool_full = true;
+        }
+    };
+    check_floor(&mut target, &mut spool_full);
+    let stored = stats.sha256.is_some() && target.is_some();
     info!(
         core_bytes = stats.bytes,
         stored_bytes = stats.stored_bytes,
@@ -475,6 +498,8 @@ pub async fn run(
         (None, _) => None,
     };
 
+    check_floor(&mut target, &mut spool_full);
+    let stored = stored && target.is_some();
     // Step 6: Assemble manifest.
     let (pod_uid, container_id) = identity
         .as_ref()
@@ -493,16 +518,18 @@ pub async fn run(
     };
 
     let any_snapshot_truncated = snapshot.files.iter().any(|f| f.truncated);
-    let proc_ref = proc_snapshot_key.map(|key| ProcSnapshotRef {
-        object_key: key,
-        truncated: any_snapshot_truncated,
-        file_count: snapshot.files.len(),
-    });
+    let proc_ref = proc_snapshot_key
+        .filter(|_| target.is_some())
+        .map(|key| ProcSnapshotRef {
+            object_key: key,
+            truncated: any_snapshot_truncated,
+            file_count: snapshot.files.len(),
+        });
 
-    let skipped_reason = if rate_suppressed {
-        Some("rate_limit")
-    } else if spool_full {
+    let skipped_reason = if spool_full {
         Some("spool_full")
+    } else if rate_suppressed {
+        Some("rate_limit")
     } else if core_write_timeout.is_some() {
         Some("core_write_timeout")
     } else {
@@ -521,11 +548,11 @@ pub async fn run(
         core: CoreRef {
             present: stored,
             object_key: target.as_ref().map(|t| t.keys.core()).filter(|_| stored),
-            sha256: stats.sha256.clone(),
+            sha256: stats.sha256.clone().filter(|_| stored),
             size_bytes: stored.then(|| stats.full_size()),
             stored_bytes: stored.then_some(stats.stored_bytes),
-            truncated: stats.truncated.is_some(),
-            truncated_reason: stats.truncated,
+            truncated: stored && stats.truncated.is_some(),
+            truncated_reason: stats.truncated.filter(|_| stored),
             skipped_reason: skipped_reason.map(str::to_string),
             codec: "zstd".to_string(),
         },
@@ -538,10 +565,10 @@ pub async fn run(
         Outcome::Filtered
     } else if !config.store_configured {
         Outcome::NoStoreDiscard
-    } else if rate_suppressed {
-        Outcome::SuppressedRateLimit
     } else if spool_full {
         Outcome::SpoolFull
+    } else if rate_suppressed {
+        Outcome::SuppressedRateLimit
     } else if core_write_timeout.is_some() {
         Outcome::CoreWriteTimeout
     } else {
@@ -557,7 +584,7 @@ pub async fn run(
         manifest_key: target.as_ref().map(|t| t.keys.manifest()),
         core_bytes: stats.bytes,
         stored_bytes: stored.then_some(stats.stored_bytes),
-        truncated: stats.truncated.is_some(),
+        truncated: stored && stats.truncated.is_some(),
         ..base_payload(&args, outcome)
     };
 

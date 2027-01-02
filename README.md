@@ -88,9 +88,11 @@ Defaults are in [docs/configuration.md](docs/configuration.md).
 - **Spool quota** - the spool has a size cap and a free-space floor. A core
   that does not fit is dropped (with its snapshot) or truncated; its manifest
   is still written (see the [chart README](charts/coredrop/README.md#spool)).
+  Below the free-space floor nothing is written.
 - **Rate limit** - per-pod core budget, so a crash loop can't flood the spool
-  or the bucket. Suppressed crashes still get a manifest, but no snapshot. The
-  limiter fails open.
+  or the bucket. Suppressed crashes still get a manifest, but no snapshot.
+  After 60 crashes of a pod in an hour, further ones are only logged and
+  counted. The limiter fails open.
 - **Restore on shutdown** - the daemon restores the node's original
   `core_pattern` and `core_pipe_limit` when it stops. `helm uninstall`
   removes the node files.

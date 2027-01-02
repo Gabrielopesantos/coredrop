@@ -168,7 +168,7 @@ async fn listen(
                         continue;
                     }
                 };
-                if payload.outcome.has_bundle() {
+                if payload.has_bundle() {
                     log_capture(&payload, Stage::Spooled);
                     wake.notify_one();
                 } else {
@@ -412,9 +412,9 @@ mod tests {
         );
     }
 
-    /// A datagram with a final outcome is counted once. A spooled capture is
-    /// counted later, when the uploader reports it, and a bad datagram is
-    /// counted as dropped.
+    /// A datagram for a capture without a bundle is counted once, whatever its
+    /// outcome. A capture with a bundle is counted later, when the uploader
+    /// reports it, and a bad datagram is counted as dropped.
     #[tokio::test]
     async fn listener_counts_final_outcomes_and_dropped_payloads() {
         let dir = TempDir::new().unwrap();
@@ -434,9 +434,16 @@ mod tests {
         ));
 
         let sender = StdUnixDatagram::unbound().unwrap();
-        for outcome in [Outcome::Spooled, Outcome::SkippedNonK8s] {
+        let key = Some("pod/cid/1-2-manifest.json".to_string());
+        for (outcome, manifest_key) in [
+            (Outcome::Spooled, key.clone()),
+            (Outcome::SuppressedRateLimit, key),
+            (Outcome::SuppressedRateLimit, None),
+            (Outcome::SkippedNonK8s, None),
+        ] {
             let p = CaptureEventPayload {
                 outcome,
+                manifest_key,
                 ..payload("default", "abc-123")
             };
             sender
@@ -447,6 +454,7 @@ mod tests {
 
         let expected = [
             "coredrop_captures_total{outcome=\"skipped-non-k8s\"} 1",
+            "coredrop_captures_total{outcome=\"suppressed-rate-limit\"} 1",
             "coredrop_event_payloads_dropped_total 1",
         ];
         tokio::time::timeout(Duration::from_secs(5), async {

@@ -44,7 +44,9 @@ daemon, and the daemon counts it.
 `core-write-timeout`, `skipped-non-k8s`, `filtered`, `no-store-discard`, `failed`. A spooled
 capture is counted once, when it is done: `uploaded`, its handler outcome
 (`suppressed-rate-limit`, `spool-full`, `core-write-timeout`) after its upload,
-or `failed` when it expires. The core byte counters and
+or `failed` when it expires. A crash that leaves no manifest, because its pod is
+past the 60 captures per hour or the disk is below its free-space floor, is
+counted at once. The core byte counters and
 `coredrop_cores_truncated_total` count at the same time. Every series starts
 at 0, so `increase()` sees the first capture. Prometheus sees only the
 captures after its first scrape of a daemon: a daemon that ran before

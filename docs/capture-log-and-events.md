@@ -49,7 +49,10 @@ LAST SEEN   TYPE      REASON       OBJECT              MESSAGE
 | No object store configured | `CoreDiscardedNoStore` |
 
 A spooled capture gets its Event once it is uploaded, so the manifest key in
-the message always exists in the store. Keys in Events, log lines and
+the message always exists in the store. An Event without a key has no manifest:
+the disk was below its free-space floor, or no store is configured. After 60
+crashes of a pod in an hour, further ones are logged as `suppressed-rate-limit`
+with no `manifest_key`, and get no Event. Keys in Events, log lines and
 manifests are relative to the store URL: with `s3://bucket/coredumps`, the
 key `<podUID>/...` is the object `coredumps/<podUID>/...` in the bucket.
 

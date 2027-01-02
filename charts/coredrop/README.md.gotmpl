@@ -165,15 +165,17 @@ daemon --> uploads ready/ (upload.concurrency at a time) --> deletes the capture
 
 - **Size.** `spool.maxSize` caps the spool, and `spool.minFreePercent` keeps
   free space on its filesystem. The spool shares `/var/lib` with the kubelet,
-  which evicts pods under disk pressure, so keep both conservative. Only core
-  writes check them: manifests are still written when the spool is full.
-  When the spool is full before a core starts, the core and its snapshot are
-  dropped; its manifest is still spooled, with
-  `skipped_reason: spool_full`, and the pod gets a `CoreDumpSpoolFull` Event.
+  which evicts pods under disk pressure, so keep both conservative.
+  When the spool is at `maxSize` before a core starts, the core and its
+  snapshot are dropped; its manifest is still spooled, with
+  `skipped_reason: spool_full`. Below `minFreePercent` nothing is written, not
+  even the manifest. In both cases the pod gets a `CoreDumpSpoolFull` Event.
   When the spool fills while a core is written, the core is kept up to that
   point, marked `truncated_reason: spool_full`, and uploaded as usual. The
-  handler checks the spool again while it writes a core, so concurrent crashes
-  count against the cap; each one can pass it by a few MiB.
+  handlers reserve space for each chunk under a shared lock. The last chunk
+  can exceed the remaining quota by about 1 MiB. Metadata also uses space.
+  The handler checks the free-space floor again before writing the snapshot
+  and manifest and discards the bundle if the floor has been reached.
 - **Retries.** A capture that fails to upload stays in the spool and is retried
   with exponential backoff (10s, doubling, up to 10 minutes). Past
   `spool.maxAgeSeconds` it is deleted and logged as `outcome="failed"`.
@@ -187,8 +189,19 @@ daemon --> uploads ready/ (upload.concurrency at a time) --> deletes the capture
 
 ## Rate limit
 
-`capture.maxCoresPerPodPerHour` (default 3) is a per-pod sliding-window budget. The
-daemon stores the window state in `recent.json` on the same hostPath as the
+`capture.maxCoresPerPodPerHour` (default 3) is a per-pod sliding-window budget:
+
+```
+crash 1-3 in an hour   core + /proc snapshot + manifest
+crash 4-60             manifest only
+crash 61 and later     only logged and counted: no files, no crictl, no Event
+```
+
+The limit of 60 is fixed. It keeps a crash loop from filling the node's disk
+with manifests, also when no core can be kept. With a core budget above 60, the
+limit is that budget; `0` turns both limits off.
+
+The handler stores the window state in `recent.json` on the same hostPath as the
 handler config (`/run/coredrop`). The daemon keeps that
 state across its own restarts, upgrades and node drains: otherwise a
 crash-looping pod could evade its budget by forcing a daemon restart. Only

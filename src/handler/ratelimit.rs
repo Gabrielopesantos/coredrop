@@ -1,4 +1,11 @@
-//! Per-pod core-upload rate limiting.
+//! Per-pod rate limiting, in two steps: a budget of cores, then a limit on
+//! captures of any kind.
+//!
+//! ```text
+//! crash 1..=max_per_hour   core + snapshot + manifest
+//! up to the capture limit  manifest only
+//! after that               only logged and counted
+//! ```
 //!
 //! A crash-looping pod would otherwise upload a full core every few seconds,
 //! forever. Handlers are short-lived kernel-exec'd processes, so the limiter
@@ -9,6 +16,10 @@
 //! limiter must never lose a core. Only *allowed* uploads are recorded, so a
 //! crash-looping pod keeps getting its budget every window instead of
 //! being starved forever.
+//!
+//! A capture that kept no core gives its core slot back, but never its
+//! capture slot: the capture limit bounds what a crash loop costs the node
+//! also when every core fails, for example on a full disk.
 
 use std::collections::BTreeMap;
 use std::io::{Read, Seek, Write};
@@ -23,6 +34,11 @@ use crate::host::ensure_private_dir;
 /// Sliding window the per-pod budget applies to.
 pub const RATE_WINDOW_SECS: i64 = 3600;
 
+/// Captures of one pod that leave files on the node per window, with or
+/// without a core. A crash past it is only logged and counted. Not an option:
+/// it is a safety limit that a pod reaches only in a crash loop.
+pub const MAX_CAPTURES_PER_POD_PER_HOUR: u32 = 60;
+
 /// Whether a core upload may proceed for a container.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RateDecision {
@@ -33,12 +49,33 @@ pub enum RateDecision {
         /// Uploads already recorded in the current window.
         recent: u32,
     },
+    /// Capture limit reached; the crash must leave no files on the node.
+    LogOnly,
 }
 
-/// `pod_uid -> epoch seconds of allowed uploads` (pruned to the window).
+/// `pod_uid -> epoch seconds` (pruned to the window).
+type Times = BTreeMap<String, Vec<i64>>;
+
 #[derive(Debug, Default, Serialize, Deserialize)]
 struct RateState {
-    events: BTreeMap<String, Vec<i64>>,
+    /// Allowed core uploads.
+    events: Times,
+    /// Captures of any kind. Missing in a file from an older version, which
+    /// stays on the node across an upgrade.
+    #[serde(default)]
+    captures: Times,
+}
+
+fn prune(times: &mut Times, now: i64) {
+    let cutoff = now - RATE_WINDOW_SECS;
+    times.retain(|_, times| {
+        times.retain(|t| *t > cutoff);
+        !times.is_empty()
+    });
+}
+
+fn count(times: &Times, scope: &str) -> u32 {
+    u32::try_from(times.get(scope).map_or(0, Vec::len)).unwrap_or(u32::MAX)
 }
 
 /// Per-pod upload budget, backed by a flock-guarded JSON state file.
@@ -49,7 +86,8 @@ pub struct RateLimiter {
 
 impl RateLimiter {
     /// Create a limiter backed by `state_path`, allowing up to
-    /// `max_per_hour` uploads per pod (`0` disables the limiter).
+    /// `max_per_hour` uploads per pod (`0` disables the limiter, the capture
+    /// limit included).
     pub fn new(state_path: impl Into<PathBuf>, max_per_hour: u32) -> Self {
         Self {
             state_path: state_path.into(),
@@ -57,7 +95,37 @@ impl RateLimiter {
         }
     }
 
-    /// Atomically check the budget and record the upload if allowed.
+    /// The capture limit: at least the core budget, so it never takes away a
+    /// core that the budget allows.
+    fn max_captures(&self) -> u32 {
+        self.max_per_hour.max(MAX_CAPTURES_PER_POD_PER_HOUR)
+    }
+
+    /// Whether `scope` has reached the capture limit. It records nothing: a
+    /// cheap check before the costly parts of a capture.
+    /// [`Self::check_and_record`] decides. `false` when the state cannot be
+    /// read.
+    #[must_use]
+    pub fn at_capture_limit(&self, scope: &str, now_epoch_secs: i64) -> bool {
+        if self.max_per_hour == 0 {
+            return false;
+        }
+        self.read_locked_state().is_ok_and(|mut state| {
+            prune(&mut state.captures, now_epoch_secs);
+            count(&state.captures, scope) >= self.max_captures()
+        })
+    }
+
+    fn read_locked_state(&self) -> std::io::Result<RateState> {
+        let mut file = std::fs::File::open(&self.state_path)?;
+        rustix::fs::flock(&file, rustix::fs::FlockOperation::LockShared)?;
+        let mut bytes = Vec::new();
+        file.read_to_end(&mut bytes)?;
+        Ok(serde_json::from_slice(&bytes)?)
+    }
+
+    /// Atomically check both limits, record the capture, and record the
+    /// upload if allowed.
     /// `now_epoch_secs` is the kernel's `%t` crash timestamp - deterministic
     /// and testable, and all handlers on a node share the same clock.
     /// `scope` is the pod UID, which is stable across container restarts.
@@ -104,14 +172,19 @@ impl RateLimiter {
 
     fn locked_check_and_record(&self, scope: &str, now: i64) -> std::io::Result<RateDecision> {
         self.with_locked_state(true, |state| {
-            let cutoff = now - RATE_WINDOW_SECS;
-            state.events.retain(|_, times| {
-                times.retain(|t| *t > cutoff);
-                !times.is_empty()
-            });
+            prune(&mut state.events, now);
+            prune(&mut state.captures, now);
 
-            let recent =
-                u32::try_from(state.events.get(scope).map_or(0, Vec::len)).unwrap_or(u32::MAX);
+            if count(&state.captures, scope) >= self.max_captures() {
+                return RateDecision::LogOnly;
+            }
+            state
+                .captures
+                .entry(scope.to_string())
+                .or_default()
+                .push(now);
+
+            let recent = count(&state.events, scope);
             if recent >= self.max_per_hour {
                 RateDecision::Suppressed { recent }
             } else {
@@ -195,6 +268,57 @@ mod tests {
         assert_eq!(
             rl.check_and_record("pod-a", 1001),
             RateDecision::Suppressed { recent: 3 }
+        );
+    }
+
+    #[test]
+    fn the_capture_limit_counts_suppressed_and_refunded_captures() {
+        let (_dir, path) = tmp_state();
+        let rl = RateLimiter::new(&path, 1);
+        let limit = i64::from(MAX_CAPTURES_PER_POD_PER_HOUR);
+        assert!(!rl.at_capture_limit("pod-a", 1000), "no state file yet");
+        for i in 0..limit {
+            assert!(!rl.at_capture_limit("pod-a", 1000 + i));
+            // Half of the captures keep no core and give the core slot back.
+            let decision = rl.check_and_record("pod-a", 1000 + i);
+            assert_ne!(decision, RateDecision::LogOnly, "capture {i}");
+            if i % 2 == 0 && decision == RateDecision::Allowed {
+                rl.refund("pod-a", 1000 + i);
+            }
+        }
+        let now = 1000 + limit;
+        assert!(rl.at_capture_limit("pod-a", now));
+        assert_eq!(rl.check_and_record("pod-a", now), RateDecision::LogOnly);
+        assert_eq!(rl.check_and_record("pod-b", now), RateDecision::Allowed);
+
+        let later = now + RATE_WINDOW_SECS;
+        assert!(!rl.at_capture_limit("pod-a", later));
+        assert_eq!(rl.check_and_record("pod-a", later), RateDecision::Allowed);
+    }
+
+    #[test]
+    fn a_core_budget_above_the_capture_limit_is_kept_in_full() {
+        let (_dir, path) = tmp_state();
+        let budget = MAX_CAPTURES_PER_POD_PER_HOUR + 5;
+        let rl = RateLimiter::new(&path, budget);
+        for i in 0..budget {
+            assert_eq!(
+                rl.check_and_record("pod-a", 1000),
+                RateDecision::Allowed,
+                "core {i}"
+            );
+        }
+        assert_eq!(rl.check_and_record("pod-a", 1000), RateDecision::LogOnly);
+    }
+
+    #[test]
+    fn keeps_the_budget_state_of_an_older_version() {
+        let (_dir, path) = tmp_state();
+        std::fs::write(&path, br#"{"events":{"pod-a":[1000]}}"#).unwrap();
+        let rl = RateLimiter::new(&path, 1);
+        assert_eq!(
+            rl.check_and_record("pod-a", 1001),
+            RateDecision::Suppressed { recent: 1 }
         );
     }
 

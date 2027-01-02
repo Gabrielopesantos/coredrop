@@ -131,6 +131,28 @@ impl Spool {
             .sum()
     }
 
+    /// Whether the spool's filesystem is above its `min_free_percent` floor.
+    /// Below it a capture writes nothing at all, not even a manifest: the
+    /// kubelet evicts pods when the disk fills up. A failed check does not
+    /// block the capture.
+    #[must_use]
+    pub fn above_free_floor(&self, min_free_percent: u8) -> bool {
+        self.disk_headroom(min_free_percent) > 0
+    }
+
+    /// Free bytes above the floor; `u64::MAX` when they cannot be read.
+    fn disk_headroom(&self, min_free_percent: u8) -> u64 {
+        match free_headroom(&self.root, min_free_percent) {
+            Ok(bytes) => bytes,
+            // No spool yet: the first capture creates it.
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => u64::MAX,
+            Err(e) => {
+                warn!(error = %e, root = %self.root.display(), "spool free-space check failed; not limiting by free space");
+                u64::MAX
+            }
+        }
+    }
+
     /// How many compressed bytes the next core may use: the lower of the
     /// headroom under `max_bytes` (`0` = no cap) and the headroom above the
     /// `min_free_percent` floor of the filesystem. `0` means the spool is
@@ -142,14 +164,7 @@ impl Spool {
         } else {
             max_bytes.saturating_sub(self.usage_bytes())
         };
-        let disk = match free_headroom(&self.root, min_free_percent) {
-            Ok(bytes) => bytes,
-            Err(e) => {
-                warn!(error = %e, root = %self.root.display(), "spool free-space check failed; not limiting by free space");
-                u64::MAX
-            }
-        };
-        quota.min(disk)
+        quota.min(self.disk_headroom(min_free_percent))
     }
 }
 
@@ -291,17 +306,12 @@ impl Bundle {
     }
 }
 
-const SPOOL_RECHECK_INTERVAL: u64 = 8 * 1024 * 1024;
-
-/// The spool's size cap and free-space floor, checked again while a core is
-/// written. The budget a capture gets before its drain does not see the
-/// bytes that concurrent captures write after it.
+/// Shared limits for core writers on the same node.
 #[derive(Debug, Clone)]
 pub struct SpoolBudget {
     spool: Spool,
     max_bytes: u64,
     min_free_percent: u8,
-    pub(crate) recheck_every: u64,
 }
 
 impl SpoolBudget {
@@ -313,16 +323,29 @@ impl SpoolBudget {
             spool,
             max_bytes,
             min_free_percent,
-            recheck_every: SPOOL_RECHECK_INTERVAL,
         }
     }
 
-    /// Whether the spool still has room, counting every bundle, the partial
-    /// cores of running captures included.
-    pub(crate) fn has_room(&self) -> bool {
-        self.spool
-            .core_budget(self.max_bytes, self.min_free_percent)
-            > 0
+    /// Reserve one input chunk plus room for zstd framing. The file length
+    /// makes the reservation visible to other processes and the spool sweep.
+    /// The lock covers only accounting and `set_len`, never compression or writes.
+    /// A killed handler leaves an incoming bundle for the usual stale sweep.
+    pub(crate) fn reserve(&self, file: &std::fs::File, stored: u64) -> std::io::Result<bool> {
+        use rustix::fs::{FlockOperation, flock};
+
+        let directory = std::fs::File::open(&self.spool.root)?;
+        flock(&directory, FlockOperation::LockExclusive)?;
+        // Return unused space from the previous chunk before checking again.
+        file.set_len(stored)?;
+        let room = self
+            .spool
+            .core_budget(self.max_bytes, self.min_free_percent);
+        if room == 0 {
+            return Ok(false);
+        }
+        let reserved = room.min(1024 * 1024 + 16 * 1024);
+        file.set_len(stored + reserved)?;
+        Ok(true)
     }
 }
 
@@ -452,6 +475,21 @@ mod tests {
     }
 
     #[test]
+    fn reservations_are_visible_to_other_handlers_and_released_on_cleanup() {
+        let (_dir, spool, first) = bundle();
+        let other = spool.create_bundle("other").unwrap();
+        let a = std::fs::File::create(first.path(CORE_FILE)).unwrap();
+        let b = std::fs::File::create(other.path(CORE_FILE)).unwrap();
+        let limit = 1024 * 1024;
+        let budget = SpoolBudget::new(spool.clone(), limit, 0);
+        assert!(budget.reserve(&a, 0).unwrap());
+        assert_eq!(spool.usage_bytes(), limit);
+        assert!(!budget.reserve(&b, 0).unwrap());
+        first.discard();
+        assert!(budget.reserve(&b, 0).unwrap());
+    }
+
+    #[test]
     fn budget_is_the_quota_headroom() {
         let (_dir, spool, bundle) = bundle();
         bundle.write_file(CORE_FILE, &[0u8; 1000]).unwrap();
@@ -468,6 +506,17 @@ mod tests {
             spool.core_budget(u64::MAX, 100),
             0,
             "a 100% floor is never met"
+        );
+    }
+
+    #[test]
+    fn free_floor_binds_only_when_the_disk_is_below_it() {
+        let (dir, spool, _bundle) = bundle();
+        assert!(spool.above_free_floor(0));
+        assert!(!spool.above_free_floor(100), "a 100% floor is never met");
+        assert!(
+            Spool::new(dir.path().join("not-created-yet")).above_free_floor(100),
+            "a missing spool does not block the first capture"
         );
     }
 

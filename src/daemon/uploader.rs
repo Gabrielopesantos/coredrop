@@ -11,7 +11,7 @@
 //! Per bundle, the upload order is core -> proc snapshot -> manifest, so a
 //! manifest in the bucket always points at complete objects.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -471,14 +471,15 @@ fn read_capture(dir: &Path) -> Result<CaptureEventPayload> {
     serde_json::from_slice(&bytes).context("parsing the bundle capture event")
 }
 
-/// The bundle names in `dir`.
+/// The bundle names in `dir`, as a set: a scan looks up every bundle it
+/// tracks.
 /// An entry error fails the listing: a short list would make
 /// `Uploader::scan` forget the state of the bundles it misses.
-fn list_names(dir: &Path) -> std::io::Result<Vec<String>> {
-    let mut names = Vec::new();
+fn list_names(dir: &Path) -> std::io::Result<HashSet<String>> {
+    let mut names = HashSet::new();
     for entry in std::fs::read_dir(dir)? {
         if let Ok(name) = entry?.file_name().into_string() {
-            names.push(name);
+            names.insert(name);
         }
     }
     Ok(names)

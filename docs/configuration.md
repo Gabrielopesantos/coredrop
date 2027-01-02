@@ -15,7 +15,7 @@ For the Helm values that set these flags, see the
 | `--store-url` | unset | `s3://bucket`/`gs://...`/`az://...`; a path after the bucket (`s3://bucket/coredumps`) is a key prefix, and keys in manifests and Events are relative to it; unset = observe-only: crashes are logged and reported, no cores are kept |
 | `--max-core-size` | `2Gi` | Stored core cap per crash; 0 = unlimited |
 | `--max-cores-per-pod-per-hour` | 3 | Per-pod core budget; further crashes keep only a manifest, and after 60 crashes in an hour (or this budget, if it is higher) they are only logged and counted. 0 = no limits |
-| `--core-write-timeout-secs` | 60 | Time limit for writing one core into the spool; past it the core is dropped to free the `core_pipe_limit` slot, and the snapshot and manifest are still spooled. 0 = no deadline |
+| `--core-write-timeout-secs` | 60 | Time limit for opening and writing one core. A timeout releases the pipe. If the file opened, the handler drops the core and keeps the snapshot and manifest subject to the free-space floor. A timeout during open fails the capture. 0 = no deadline |
 | `--spool-dir` | `/var/lib/coredrop/spool` | Spool root on the node |
 | `--spool-max-size` | `10Gi` | Spool size cap; 0 = no cap |
 | `--spool-min-free-percent` | 15 | Free-space floor of the spool's filesystem; below it nothing is written |

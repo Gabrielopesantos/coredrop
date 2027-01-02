@@ -25,7 +25,7 @@ at startup.
 | Key | Type | Default | Description |
 |-----|------|---------|-------------|
 | capture.clusterName | string | `""` | Name of the cluster, for deployments that share one bucket or one Prometheus: the first segment of the object keys, the manifest's `cluster_name` and the `PodMonitor`'s `cluster` label. ASCII letters, digits, `.`, `_` and `-`. Empty leaves all three out. |
-| capture.coreWriteTimeoutSeconds | int | `60` | Time limit in seconds for the handler to write a core into the spool; past it the core is dropped, and the snapshot and manifest are still spooled. `0` disables. |
+| capture.coreWriteTimeoutSeconds | int | `60` | Time limit in seconds for opening and writing a core. An open timeout fails the capture. A later timeout drops the core and keeps the snapshot and manifest if disk space permits. `0` disables. |
 | capture.filter.exclude | list | `[]` | Never capture crashes that match one of these entries; wins over `include`. Example: `[{namespace: kube-system}, {container: istio-proxy}]`. |
 | capture.filter.include | list | `[]` | Capture only crashes that match one of these entries; empty captures all. Example: `[{namespace: "team-*"}]`. |
 | capture.maxCoreSize | string | `"2Gi"` | Truncate stored cores at this size, as a Kubernetes quantity (`2Gi`, `500M`) or a byte count. `0` = no limit. |

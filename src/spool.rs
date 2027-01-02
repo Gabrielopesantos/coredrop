@@ -330,7 +330,7 @@ impl SpoolBudget {
     /// makes the reservation visible to other processes and the spool sweep.
     /// The lock covers only accounting and `set_len`, never compression or writes.
     /// A killed handler leaves an incoming bundle for the usual stale sweep.
-    pub(crate) fn reserve(&self, file: &std::fs::File, stored: u64) -> std::io::Result<bool> {
+    pub(crate) fn reserve(&self, file: &std::fs::File, stored: u64) -> std::io::Result<u64> {
         use rustix::fs::{FlockOperation, flock};
 
         let directory = std::fs::File::open(&self.spool.root)?;
@@ -341,11 +341,11 @@ impl SpoolBudget {
             .spool
             .core_budget(self.max_bytes, self.min_free_percent);
         if room == 0 {
-            return Ok(false);
+            return Ok(0);
         }
         let reserved = room.min(1024 * 1024 + 16 * 1024);
         file.set_len(stored + reserved)?;
-        Ok(true)
+        Ok(room)
     }
 }
 
@@ -482,11 +482,11 @@ mod tests {
         let b = std::fs::File::create(other.path(CORE_FILE)).unwrap();
         let limit = 1024 * 1024;
         let budget = SpoolBudget::new(spool.clone(), limit, 0);
-        assert!(budget.reserve(&a, 0).unwrap());
+        assert_eq!(budget.reserve(&a, 0).unwrap(), limit);
         assert_eq!(spool.usage_bytes(), limit);
-        assert!(!budget.reserve(&b, 0).unwrap());
+        assert_eq!(budget.reserve(&b, 0).unwrap(), 0);
         first.discard();
-        assert!(budget.reserve(&b, 0).unwrap());
+        assert_eq!(budget.reserve(&b, 0).unwrap(), limit);
     }
 
     #[test]

@@ -5,6 +5,7 @@
 
 use std::path::PathBuf;
 use std::pin::Pin;
+use std::sync::Arc;
 use std::task::{Context as TaskContext, Poll};
 use std::time::Duration;
 
@@ -112,7 +113,7 @@ impl CoreDrain {
     /// # Errors
     ///
     /// [`CoreWriteTimeout`] when `deadline` passes before the core is stored,
-    /// and otherwise only when the core file cannot be created or written.
+    /// An open timeout fails the capture because the file may still appear.
     pub async fn drain_core<R>(
         &self,
         reader: &mut R,
@@ -121,26 +122,53 @@ impl CoreDrain {
     where
         R: AsyncRead + Unpin + ?Sized,
     {
-        let file = tokio::fs::OpenOptions::new()
+        let deadline_at = deadline.map(|d| Instant::now() + d);
+        // A cancelled open can still create the file. Fail the capture so the
+        // caller discards the whole directory before a late open can publish it.
+        let mut options = tokio::fs::OpenOptions::new();
+        let open = options
             .write(true)
             .create_new(true)
             .mode(0o600)
-            .open(&self.path)
+            .open(&self.path);
+        let file = race(open, deadline_at)
             .await
+            .context("core drain exceeded the deadline while opening the core")?
             .with_context(|| format!("creating {}", self.path.display()))?;
         // The caller syncs the file once it has released the core pipe: a
         // slow fsync must not hold the kernel's `core_pipe_limit` slot.
-        let (stats, _file) = stream_core_through_zstd(
+        let reservation = if let Some(budget) = &self.budget
+            && self.max_stored_bytes != u64::MAX
+        {
+            let handle = encoder_step(file.try_clone(), deadline_at, 0, "cloning").await?;
+            Some(Reservation {
+                file: Arc::new(handle.into_std().await),
+                budget: budget.clone(),
+            })
+        } else {
+            None
+        };
+        stream_core_through_zstd(
             reader,
             file,
-            self.max_core_bytes,
+            if self.max_core_bytes == 0 {
+                u64::MAX
+            } else {
+                self.max_core_bytes
+            },
             self.max_stored_bytes,
-            self.budget.as_ref(),
-            deadline,
+            reservation,
+            deadline_at,
         )
-        .await?;
-        Ok(stats)
+        .await
     }
+}
+
+fn read_limit(cap: u64, drained: u64, capacity: usize) -> usize {
+    let remaining = cap.saturating_sub(drained).max(1);
+    usize::try_from(remaining)
+        .unwrap_or(usize::MAX)
+        .min(capacity)
 }
 
 /// Put `deadline_at` on one await.
@@ -156,12 +184,12 @@ async fn race<T>(
 
 /// Run one encoder step under the deadline. `what` names the step in the
 /// log line and the error.
-async fn encoder_step(
-    fut: impl std::future::Future<Output = std::io::Result<()>>,
+async fn encoder_step<T>(
+    fut: impl std::future::Future<Output = std::io::Result<T>>,
     deadline_at: Option<Instant>,
     drained: u64,
     what: &str,
-) -> Result<()> {
+) -> Result<T> {
     match race(fut, deadline_at).await {
         Err(_elapsed) => {
             warn!(drained, "core drain exceeded the deadline while {what}");
@@ -171,50 +199,48 @@ async fn encoder_step(
     }
 }
 
-/// Whether `budget` reports the spool full, checked once `stored` has grown
-/// by its recheck interval since `checked_at`.
-fn spool_filled(budget: Option<&SpoolBudget>, stored: u64, checked_at: &mut u64) -> bool {
-    let Some(budget) = budget else {
-        return false;
-    };
-    if stored - *checked_at < budget.recheck_every {
-        return false;
+struct Reservation {
+    file: Arc<std::fs::File>,
+    budget: SpoolBudget,
+}
+
+impl Reservation {
+    async fn reserve(
+        &self,
+        stored: u64,
+        deadline_at: Option<Instant>,
+        drained: u64,
+    ) -> Result<bool> {
+        let budget = self.budget.clone();
+        let file = Arc::clone(&self.file);
+        let task = tokio::task::spawn_blocking(move || budget.reserve(&file, stored));
+        race(task, deadline_at)
+            .await
+            .map_err(|_| CoreWriteTimeout { bytes: drained })?
+            .context("joining the spool reservation task")?
+            .context("reserving space for the core")
     }
-    *checked_at = stored;
-    let full = !budget.has_room();
-    if full {
-        warn!(stored, "spool is full - keeping the core so far");
-    }
-    full
 }
 
 /// Stream `core` through zstd into `sink`, hashing what is stored, until EOF
 /// or a limit: `max_core_bytes` uncompressed or `max_stored_bytes`
 /// compressed. The rest of a core past a limit is not read. The compressed
 /// check runs after each [`BUDGET_FLUSH_INTERVAL`] of input, so the stored
-/// size can pass `max_stored_bytes` by up to that much. With a `budget`, the
-/// whole spool is checked again after each `recheck_every` stored bytes. An
+/// size can pass `max_stored_bytes` by up to that much. With a `budget`, each
+/// flush interval reserves space against concurrent writers. An
 /// EOF before the size that the core's ELF headers declare is a truncated
-/// core: the kernel ends an interrupted dump with a normal EOF. Returns the
-/// stats and the sink.
-pub(crate) async fn stream_core_through_zstd<R, W>(
+/// core: the kernel ends an interrupted dump with a normal EOF.
+async fn stream_core_through_zstd<R>(
     core: &mut R,
-    sink: W,
-    max_core_bytes: u64,
+    sink: tokio::fs::File,
+    cap: u64,
     max_stored_bytes: u64,
-    budget: Option<&SpoolBudget>,
-    deadline: Option<Duration>,
-) -> Result<(CoreStats, W)>
+    reservation: Option<Reservation>,
+    deadline_at: Option<Instant>,
+) -> Result<CoreStats>
 where
     R: AsyncRead + Unpin + ?Sized,
-    W: AsyncWrite + Unpin,
 {
-    let deadline_at = deadline.map(|d| Instant::now() + d);
-    let cap = if max_core_bytes == 0 {
-        u64::MAX
-    } else {
-        max_core_bytes
-    };
     let hashing = HashingWriter {
         inner: sink,
         hasher: Sha256::new(),
@@ -226,10 +252,12 @@ where
     let mut drained = 0u64;
     let mut written = 0u64;
     let mut unflushed = 0u64;
-    let mut checked_at = 0u64;
     let mut probe = CoreSizeProbe::default();
     let truncated = loop {
-        let n = match race(core.read(&mut buf), deadline_at).await {
+        // Stop at the cap. Only an unknown size needs one byte of lookahead.
+        let limit = read_limit(cap, drained, buf.len())
+            .min(usize::try_from(BUDGET_FLUSH_INTERVAL - unflushed).unwrap_or(buf.len()));
+        let n = match race(core.read(&mut buf[..limit]), deadline_at).await {
             Err(_elapsed) => {
                 warn!(drained, "core drain exceeded the deadline while reading");
                 return Err(CoreWriteTimeout { bytes: drained }.into());
@@ -263,6 +291,14 @@ where
         // min() keeps the value <= n, so the conversion back to usize cannot fail.
         let take = usize::try_from((n as u64).min(cap.saturating_sub(written))).unwrap_or(n);
         if take > 0 {
+            if unflushed == 0
+                && let Some(reservation) = &reservation
+                && !reservation
+                    .reserve(encoder.get_ref().bytes, deadline_at, drained)
+                    .await?
+            {
+                break Some(TruncatedReason::SpoolFull);
+            }
             encoder_step(
                 encoder.write_all(&buf[..take]),
                 deadline_at,
@@ -271,13 +307,13 @@ where
             )
             .await?;
             written += take as u64;
-            unflushed += take as u64;
+            if max_stored_bytes != u64::MAX {
+                unflushed += take as u64;
+            }
             if max_stored_bytes != u64::MAX && unflushed >= BUDGET_FLUSH_INTERVAL {
                 unflushed = 0;
                 encoder_step(encoder.flush(), deadline_at, drained, "flushing").await?;
-                // The flush put the stored bytes on disk, so the spool's
-                // usage includes them.
-                if spool_filled(budget, encoder.get_ref().bytes, &mut checked_at) {
+                if encoder.get_ref().bytes >= max_stored_bytes && probe.is_cut_off(drained) {
                     break Some(TruncatedReason::SpoolFull);
                 }
             }
@@ -290,6 +326,32 @@ where
         }
     };
 
+    if written == 0 && truncated == Some(TruncatedReason::SpoolFull) {
+        return Ok(CoreStats {
+            bytes: drained,
+            truncated,
+            ..CoreStats::default()
+        });
+    }
+    finish(
+        encoder,
+        reservation.is_some(),
+        deadline_at,
+        drained,
+        probe.size(),
+        truncated,
+    )
+    .await
+}
+
+async fn finish(
+    mut encoder: ZstdEncoder<HashingWriter<tokio::fs::File>>,
+    reserved: bool,
+    deadline_at: Option<Instant>,
+    drained: u64,
+    declared_bytes: Option<u64>,
+    truncated: Option<TruncatedReason>,
+) -> Result<CoreStats> {
     encoder_step(encoder.shutdown(), deadline_at, drained, "finalizing").await?;
 
     let HashingWriter {
@@ -297,16 +359,22 @@ where
         hasher,
         bytes: stored_bytes,
     } = encoder.into_inner();
-    Ok((
-        CoreStats {
-            bytes: drained,
-            declared_bytes: probe.size(),
-            stored_bytes,
-            sha256: Some(hex(&hasher.finalize())),
-            truncated,
-        },
-        inner,
-    ))
+    if reserved {
+        encoder_step(
+            inner.set_len(stored_bytes),
+            deadline_at,
+            drained,
+            "truncating",
+        )
+        .await?;
+    }
+    Ok(CoreStats {
+        bytes: drained,
+        declared_bytes,
+        stored_bytes,
+        sha256: Some(hex(&hasher.finalize())),
+        truncated,
+    })
 }
 
 struct HashingWriter<W> {
@@ -481,6 +549,20 @@ mod tests {
         assert_eq!(unzstd(&stored).await, &core[..1_000_000]);
     }
 
+    #[tokio::test]
+    async fn a_cap_inside_the_headers_has_a_stable_lower_bound() {
+        let core = synthetic_core(4_000_000);
+        for split in [64, 4096] {
+            let (_dir, _spool, bundle) = bundle();
+            let mut reader = (&core[..split]).chain(&core[split..]);
+            let stats = drain(&bundle, &mut reader, 64, u64::MAX, None)
+                .await
+                .unwrap();
+            assert_eq!(stats.full_size(), 64);
+            assert_eq!(stats.truncated, Some(TruncatedReason::SizeCap));
+        }
+    }
+
     #[tokio::test(start_paused = true)]
     async fn a_stall_at_exactly_the_cap_keeps_the_core() {
         let core = synthetic_core(4 << 20);
@@ -539,39 +621,40 @@ mod tests {
         assert_eq!(prefix, &core[..prefix.len()], "stored core is a prefix");
     }
 
-    /// Two captures start with the same budget, from the same spool usage.
-    /// The recheck during the write counts each other's bytes, so together
-    /// they stay near the cap instead of each filling it.
+    /// All four handlers see the same initial headroom. The real reservation
+    /// path must limit their combined writes, including the final chunk.
     #[tokio::test]
     async fn concurrent_drains_share_the_spool_cap() {
         const MAX: u64 = 4 * 1024 * 1024;
         let core = incompressible(12 * 1024 * 1024);
         let dir = TempDir::new().unwrap();
         let spool = Spool::new(dir.path().join("spool"));
-        let a = spool.create_bundle("1-1-pod-a").unwrap();
-        let b = spool.create_bundle("1-2-pod-b").unwrap();
-        let budget = spool.core_budget(MAX, 0);
-        assert_eq!(budget, MAX);
-        let drain_for = |bundle: &Bundle| {
-            let mut spool_budget = SpoolBudget::new(spool.clone(), MAX, 0);
-            spool_budget.recheck_every = 0;
-            CoreDrain::new(bundle.path(CORE_FILE), 0, budget, Some(spool_budget))
-        };
-        let (drain_a, drain_b) = (drain_for(&a), drain_for(&b));
-
-        let (mut reader_a, mut reader_b): (&[u8], &[u8]) = (&core, &core);
-        let (stats_a, stats_b) = tokio::join!(
-            drain_a.drain_core(&mut reader_a, None),
-            drain_b.drain_core(&mut reader_b, None),
-        );
-        let (stats_a, stats_b) = (stats_a.unwrap(), stats_b.unwrap());
-
-        for stats in [&stats_a, &stats_b] {
+        let drains = (0..4)
+            .map(|id| {
+                let bundle = spool.create_bundle(&format!("1-{id}-pod-a")).unwrap();
+                let budget = spool.core_budget(MAX, 0);
+                assert_eq!(budget, MAX);
+                CoreDrain::new(
+                    bundle.path(CORE_FILE),
+                    0,
+                    budget,
+                    Some(SpoolBudget::new(spool.clone(), MAX, 0)),
+                )
+            })
+            .collect::<Vec<_>>();
+        let results = futures_util::future::join_all(drains.iter().map(|drain| {
+            let mut reader = core.as_slice();
+            async move { drain.drain_core(&mut reader, None).await.unwrap() }
+        }))
+        .await;
+        for stats in &results {
             assert_eq!(stats.truncated, Some(TruncatedReason::SpoolFull));
         }
-        // Each capture can pass the cap by one flush interval plus one read
-        // chunk before its next check.
-        let slack = 2 * (BUDGET_FLUSH_INTERVAL + CORE_READ_CHUNK as u64);
+        assert_eq!(
+            spool.usage_bytes(),
+            results.iter().map(|s| s.stored_bytes).sum::<u64>()
+        );
+        let slack = 1024 * 1024 + 16 * 1024;
         assert!(
             spool.usage_bytes() <= MAX + slack,
             "spool holds {} bytes, cap {MAX}",

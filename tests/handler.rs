@@ -537,6 +537,16 @@ async fn run_below_the_free_space_floor_writes_nothing() {
         .unwrap();
     let bundle = ready_bundle(&config, CONTAINER_ID, TS + 10, pid);
     assert!(bundle.join(spool::CORE_FILE).exists(), "slot refunded");
+    assert_eq!(recv_event(&listener).outcome, Outcome::Spooled);
+
+    // Disk pressure takes precedence over an exhausted per-pod core budget.
+    config.spool_min_free_percent = 100;
+    run_without_reading(capture_args(pid, 11, TS + 20), &config)
+        .await
+        .unwrap();
+    let event = recv_event(&listener);
+    assert_eq!(event.outcome, Outcome::SpoolFull);
+    assert!(!event.has_bundle());
 }
 
 /// A crash loop: past the capture limit a crash leaves no files and does not

@@ -306,17 +306,12 @@ impl Bundle {
     }
 }
 
-const SPOOL_RECHECK_INTERVAL: u64 = 8 * 1024 * 1024;
-
-/// The spool's size cap and free-space floor, checked again while a core is
-/// written. The budget a capture gets before its drain does not see the
-/// bytes that concurrent captures write after it.
+/// Shared limits for core writers on the same node.
 #[derive(Debug, Clone)]
 pub struct SpoolBudget {
     spool: Spool,
     max_bytes: u64,
     min_free_percent: u8,
-    pub(crate) recheck_every: u64,
 }
 
 impl SpoolBudget {
@@ -328,16 +323,29 @@ impl SpoolBudget {
             spool,
             max_bytes,
             min_free_percent,
-            recheck_every: SPOOL_RECHECK_INTERVAL,
         }
     }
 
-    /// Whether the spool still has room, counting every bundle, the partial
-    /// cores of running captures included.
-    pub(crate) fn has_room(&self) -> bool {
-        self.spool
-            .core_budget(self.max_bytes, self.min_free_percent)
-            > 0
+    /// Reserve one input chunk plus room for zstd framing. The file length
+    /// makes the reservation visible to other processes and the spool sweep.
+    /// The lock covers only accounting and `set_len`, never compression or writes.
+    /// A killed handler leaves an incoming bundle for the usual stale sweep.
+    pub(crate) fn reserve(&self, file: &std::fs::File, stored: u64) -> std::io::Result<bool> {
+        use rustix::fs::{FlockOperation, flock};
+
+        let directory = std::fs::File::open(&self.spool.root)?;
+        flock(&directory, FlockOperation::LockExclusive)?;
+        // Return unused space from the previous chunk before checking again.
+        file.set_len(stored)?;
+        let room = self
+            .spool
+            .core_budget(self.max_bytes, self.min_free_percent);
+        if room == 0 {
+            return Ok(false);
+        }
+        let reserved = room.min(1024 * 1024 + 16 * 1024);
+        file.set_len(stored + reserved)?;
+        Ok(true)
     }
 }
 
@@ -464,6 +472,21 @@ mod tests {
 
         bundle.discard();
         assert!(!spool.incoming_dir().join("1-2-pod-cid").exists());
+    }
+
+    #[test]
+    fn reservations_are_visible_to_other_handlers_and_released_on_cleanup() {
+        let (_dir, spool, first) = bundle();
+        let other = spool.create_bundle("other").unwrap();
+        let a = std::fs::File::create(first.path(CORE_FILE)).unwrap();
+        let b = std::fs::File::create(other.path(CORE_FILE)).unwrap();
+        let limit = 1024 * 1024;
+        let budget = SpoolBudget::new(spool.clone(), limit, 0);
+        assert!(budget.reserve(&a, 0).unwrap());
+        assert_eq!(spool.usage_bytes(), limit);
+        assert!(!budget.reserve(&b, 0).unwrap());
+        first.discard();
+        assert!(budget.reserve(&b, 0).unwrap());
     }
 
     #[test]

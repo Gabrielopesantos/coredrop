@@ -64,7 +64,7 @@ spool:
 
 # How the daemon uploads the spool.
 upload:
-  # -- Captures uploaded at the same time.
+  # -- Captures uploaded at the same time. Uploads share 120 MiB of buffers; above 12, raise `resources.limits.memory` by 10Mi for each one more.
   concurrency: 2
   # -- Time limit in seconds for one upload attempt of one capture; it is retried after. `0` = no limit.
   timeoutSeconds: 600

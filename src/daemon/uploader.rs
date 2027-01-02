@@ -269,6 +269,7 @@ impl Uploader {
     ) {
         let now = Instant::now();
         let limit = self.settings.concurrency.max(1);
+        let parts = upload::parts_per_upload(limit);
         for (name, p) in pending.iter_mut() {
             if tasks.len() >= limit {
                 break;
@@ -287,7 +288,8 @@ impl Uploader {
                     None
                 } else {
                     let started = Instant::now();
-                    let payload = upload_bundle(&store, &dir, deadline_at, &mut cancel).await?;
+                    let payload =
+                        upload_bundle(&store, &dir, parts, deadline_at, &mut cancel).await?;
                     Some((payload, started.elapsed()))
                 };
                 let deleted = tokio::fs::remove_dir_all(&dir)
@@ -415,6 +417,7 @@ impl Uploader {
 async fn upload_bundle(
     store: &Arc<dyn ObjectStore>,
     dir: &Path,
+    parts: usize,
     deadline_at: Option<Instant>,
     cancel: &mut upload::Cancel,
 ) -> Result<CaptureEventPayload> {
@@ -433,6 +436,7 @@ async fn upload_bundle(
             store,
             &dir.join(spool::CORE_FILE),
             core_key,
+            parts,
             deadline_at,
             cancel,
         )
@@ -443,6 +447,7 @@ async fn upload_bundle(
             store,
             &dir.join(spool::SNAPSHOT_FILE),
             &snapshot.object_key,
+            parts,
             deadline_at,
             cancel,
         )

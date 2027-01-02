@@ -68,7 +68,7 @@ async fn run(args: DaemonArgs) -> Result<()> {
     );
     // Take over SIGTERM/SIGINT before core_pattern is installed. A signal
     // that arrives with the default action kills the daemon without the
-    // restore, and the node's original pattern is lost.
+    // restore, and the node keeps our pattern until the next daemon.
     let mut shutdown = ShutdownSignal::new()?;
 
     let store = args.object_store().inspect_err(|e| {
@@ -135,6 +135,7 @@ async fn run(args: DaemonArgs) -> Result<()> {
         args.pipe_limit,
         args.core_pattern_path.clone(),
         args.core_pipe_limit_path.clone(),
+        config_path.parent().unwrap_or(config_path),
     ) {
         Ok(g) => {
             info!(

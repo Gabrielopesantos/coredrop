@@ -64,7 +64,7 @@ at startup.
 | spool.maxSize | string | `"10Gi"` | Cap on the spool's total size, as a Kubernetes quantity (`10Gi`, `500M`) or a byte count. Only core writes check it: a core that does not fit is dropped (with its snapshot) or truncated, and its manifest is still written. `0` = no cap. |
 | spool.minFreePercent | int | `15` | Free-space floor of the spool's filesystem, in percent; below it nothing is written, and crashes are only logged and reported. |
 | tolerations | list | `[{"operator":"Exists"}]` | Pod tolerations (defaults to tolerating everything so it runs on all nodes). |
-| upload.concurrency | int | `2` | Captures uploaded at the same time. |
+| upload.concurrency | int | `2` | Captures uploaded at the same time. Uploads share 120 MiB of buffers; above 12, raise `resources.limits.memory` by 10Mi for each one more. |
 | upload.shutdownFlushSeconds | int | `25` | On pod shutdown, seconds the daemon keeps uploading the spool. The pod's termination grace period is this plus 10. |
 | upload.timeoutSeconds | int | `600` | Time limit in seconds for one upload attempt of one capture; it is retried after. `0` = no limit. |
 
@@ -348,7 +348,9 @@ daemon uploads from its pod, so the object-store endpoint can be a cluster
 DNS name.
 
 Uninstalling the release stops the daemon, which restores the node's original
-`core_pattern` on shutdown.
+`core_pattern` on shutdown. The daemon also saves the original values in
+`/run/coredrop` (`core_pattern.orig`, `core_pipe_limit.orig`), so they are not
+lost when it is killed: the next daemon restores them when it stops.
 
 ## CRI socket
 
@@ -381,12 +383,13 @@ usually a restart, upgrade or node drain, not an uninstall. Removing them is
 instead a `post-delete` hook (`cleanup.enabled`, on by default): a Job that
 applies a short-lived DaemonSet, waits for it to roll out on every
 node, then deletes it. On each node that worker removes the handler binary,
-`handler.json`, `events.sock` and `recent.json`, the spool's `incoming/` and
+`handler.json`, `events.sock`, `recent.json` and the saved sysctl values, the spool's `incoming/` and
 `ready/` directories, then the `corePattern.hostBinDir`,
 `/run/coredrop` and `spool.hostDir` directories themselves.
-If the daemon was killed without a clean shutdown, the worker also resets
-`core_pattern` to the kernel default `core` and `core_pipe_limit` to `0` if
-the pattern still points at the handler.
+If the daemon was killed without a clean shutdown and `core_pattern` still
+points at the handler, the worker also restores `core_pattern` and
+`core_pipe_limit` to the values the daemon saved, or to the kernel defaults
+(`core` and `0`) when there are none.
 
 Uninstalling deletes every capture still in the spool. Wait for the spool to
 drain first if those captures matter: the daemon logs `capture complete` for

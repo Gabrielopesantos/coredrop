@@ -6,8 +6,8 @@
 #      (CorePatternGuard), and the post-delete hook removes the hostPath dirs.
 #   B  unclean uninstall: the daemon is frozen with SIGSTOP first. SIGTERM
 #      stays pending, the kubelet SIGKILLs it after the grace period, and the
-#      restore never runs. The hook's cleanup worker must then reset the stale
-#      core_pattern to the kernel default. The worker and the SIGKILL can come
+#      restore never runs. The hook's cleanup worker must then restore the
+#      values that the daemon saved in /run/coredrop. The worker and the SIGKILL can come
 #      in either order; the result is the same.
 #
 # See README.md.
@@ -129,7 +129,7 @@ install_coredrop >/dev/null
 assert_installed
 
 # --- B. unclean uninstall ----------------------------------------------------
-log "B: daemon dies without restoring core_pattern; the cleanup worker resets it"
+log "B: daemon dies without restoring core_pattern; the cleanup worker restores it"
 stopped_pid="$(daemon_host_pid)"
 node_exec kill -STOP "$stopped_pid"
 log "  daemon (host pid $stopped_pid) frozen with SIGSTOP"
@@ -143,16 +143,16 @@ else
   stopped_pid=""
 fi
 reset="$(node_pattern)"
-if [ "$reset" = "core" ]; then
-  log "  core_pattern reset to core by the cleanup worker"
+if [ "$reset" = "$orig" ]; then
+  log "  core_pattern restored to its pre-install value by the cleanup worker"
 else
-  warn "  core_pattern is '$reset', expected the worker to reset it to 'core'"; fail=1
+  warn "  core_pattern is '$reset', expected the worker to restore '$orig'"; fail=1
 fi
 reset_pipe_limit="$(node_pipe_limit)"
-if [ "$reset_pipe_limit" = "0" ]; then
-  log "  core_pipe_limit reset to 0 by the cleanup worker"
+if [ "$reset_pipe_limit" = "$orig_pipe_limit" ]; then
+  log "  core_pipe_limit restored to its pre-install value by the cleanup worker"
 else
-  warn "  core_pipe_limit is '$reset_pipe_limit', expected the worker to reset it to 0"; fail=1
+  warn "  core_pipe_limit is '$reset_pipe_limit', expected the worker to restore '$orig_pipe_limit'"; fail=1
 fi
 assert_node_clean
 
@@ -163,7 +163,7 @@ install_coredrop >/dev/null
 assert_installed
 
 # --- no crash hit a missing handler ------------------------------------------
-# The cleanup worker resets core_pattern before it removes the binary, and the
+# The cleanup worker restores core_pattern before it removes the binary, and the
 # daemon restores it before it stops. Either order keeps crashes away from a
 # missing handler.
 pipe_failures_after="$(pipe_failures)"

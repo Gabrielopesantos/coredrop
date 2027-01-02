@@ -5,15 +5,13 @@
 //! capture config to a hostPath file at startup ([`HandlerConfig::write`]);
 //! the handler reads it ([`HandlerConfig::read`]) from the same host path.
 
-use std::io::Write;
-use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 
 use crate::filter::CaptureFilter;
-use crate::host::ensure_private_dir;
+use crate::host::{ensure_private_dir, write_private_file};
 use crate::spool;
 
 /// Host path the daemon writes the serialized [`HandlerConfig`] to, and the
@@ -313,32 +311,10 @@ impl HandlerConfig {
         }
         let json = serde_json::to_vec_pretty(self).context("serializing handler config")?;
 
-        // Write a temp file and rename it over `path`. A handler that starts
-        // while the daemon writes must see the old file or the new one, never
-        // a half-written one: it would fall back to defaults and discard the
-        // core. `create_new` (`O_EXCL`) also means the file is always a new
-        // inode, so `mode(0o600)` always applies, and a planted file or
-        // symlink at either path is replaced, never written through.
-        let mut tmp = path.as_os_str().to_owned();
-        tmp.push(".tmp");
-        let tmp = PathBuf::from(tmp);
-        match std::fs::remove_file(&tmp) {
-            Ok(()) => {}
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-            Err(e) => return Err(e).with_context(|| format!("removing stale {}", tmp.display())),
-        }
-        let mut file = std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .open(&tmp)
-            .with_context(|| format!("creating {}", tmp.display()))?;
-        file.write_all(&json)
-            .and_then(|()| file.sync_all())
-            .with_context(|| format!("writing {}", tmp.display()))?;
-        std::fs::rename(&tmp, path)
-            .with_context(|| format!("renaming {} to {}", tmp.display(), path.display()))?;
-        Ok(())
+        // A handler that starts while the daemon writes must see the old file
+        // or the new one, never a half-written one: it would fall back to
+        // defaults and discard the core.
+        write_private_file(path, &json).with_context(|| format!("writing {}", path.display()))
     }
 }
 

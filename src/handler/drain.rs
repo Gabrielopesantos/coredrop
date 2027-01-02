@@ -112,7 +112,7 @@ impl CoreDrain {
     /// # Errors
     ///
     /// [`CoreWriteTimeout`] when `deadline` passes before the core is stored,
-    /// and otherwise only when the core file cannot be created or written.
+    /// An open timeout fails the capture because the file may still appear.
     pub async fn drain_core<R>(
         &self,
         reader: &mut R,
@@ -121,12 +121,18 @@ impl CoreDrain {
     where
         R: AsyncRead + Unpin + ?Sized,
     {
-        let file = tokio::fs::OpenOptions::new()
+        let deadline_at = deadline.map(|d| Instant::now() + d);
+        // A cancelled open can still create the file. Fail the capture so the
+        // caller discards the whole directory before a late open can publish it.
+        let mut options = tokio::fs::OpenOptions::new();
+        let open = options
             .write(true)
             .create_new(true)
             .mode(0o600)
-            .open(&self.path)
+            .open(&self.path);
+        let file = race(open, deadline_at)
             .await
+            .context("core drain exceeded the deadline while opening the core")?
             .with_context(|| format!("creating {}", self.path.display()))?;
         // The caller syncs the file once it has released the core pipe: a
         // slow fsync must not hold the kernel's `core_pipe_limit` slot.
@@ -136,11 +142,18 @@ impl CoreDrain {
             self.max_core_bytes,
             self.max_stored_bytes,
             self.budget.as_ref(),
-            deadline,
+            deadline_at,
         )
         .await?;
         Ok(stats)
     }
+}
+
+fn read_limit(cap: u64, drained: u64, capacity: usize) -> usize {
+    let remaining = cap.saturating_sub(drained).max(1);
+    usize::try_from(remaining)
+        .unwrap_or(usize::MAX)
+        .min(capacity)
 }
 
 /// Put `deadline_at` on one await.
@@ -197,19 +210,18 @@ fn spool_filled(budget: Option<&SpoolBudget>, stored: u64, checked_at: &mut u64)
 /// EOF before the size that the core's ELF headers declare is a truncated
 /// core: the kernel ends an interrupted dump with a normal EOF. Returns the
 /// stats and the sink.
-pub(crate) async fn stream_core_through_zstd<R, W>(
+async fn stream_core_through_zstd<R, W>(
     core: &mut R,
     sink: W,
     max_core_bytes: u64,
     max_stored_bytes: u64,
     budget: Option<&SpoolBudget>,
-    deadline: Option<Duration>,
+    deadline_at: Option<Instant>,
 ) -> Result<(CoreStats, W)>
 where
     R: AsyncRead + Unpin + ?Sized,
     W: AsyncWrite + Unpin,
 {
-    let deadline_at = deadline.map(|d| Instant::now() + d);
     let cap = if max_core_bytes == 0 {
         u64::MAX
     } else {
@@ -229,7 +241,9 @@ where
     let mut checked_at = 0u64;
     let mut probe = CoreSizeProbe::default();
     let truncated = loop {
-        let n = match race(core.read(&mut buf), deadline_at).await {
+        // Stop at the cap. Only an unknown size needs one byte of lookahead.
+        let limit = read_limit(cap, drained, buf.len());
+        let n = match race(core.read(&mut buf[..limit]), deadline_at).await {
             Err(_elapsed) => {
                 warn!(drained, "core drain exceeded the deadline while reading");
                 return Err(CoreWriteTimeout { bytes: drained }.into());
@@ -479,6 +493,20 @@ mod tests {
         assert_eq!(stats.full_size(), 4_000_000);
         let stored = std::fs::read(bundle.path(CORE_FILE)).unwrap();
         assert_eq!(unzstd(&stored).await, &core[..1_000_000]);
+    }
+
+    #[tokio::test]
+    async fn a_cap_inside_the_headers_has_a_stable_lower_bound() {
+        let core = synthetic_core(4_000_000);
+        for split in [64, 4096] {
+            let (_dir, _spool, bundle) = bundle();
+            let mut reader = (&core[..split]).chain(&core[split..]);
+            let stats = drain(&bundle, &mut reader, 64, u64::MAX, None)
+                .await
+                .unwrap();
+            assert_eq!(stats.full_size(), 64);
+            assert_eq!(stats.truncated, Some(TruncatedReason::SizeCap));
+        }
     }
 
     #[tokio::test(start_paused = true)]

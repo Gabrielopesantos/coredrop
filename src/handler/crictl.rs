@@ -106,8 +106,9 @@ pub async fn inspect_with_timeout(
     };
     let mut cmd = tokio::process::Command::new(&crictl);
     cmd.arg("inspect").arg(container_id);
-    cmd.stdout(std::process::Stdio::piped());
-    cmd.stderr(std::process::Stdio::null());
+    // The handler's stdin is the kernel's core pipe: a crictl before the drain
+    // must not get it.
+    cmd.stdin(std::process::Stdio::null());
     // A timeout drops the `output()` future; without this the child keeps
     // running on the node after the handler exits.
     cmd.kill_on_drop(true);
@@ -138,6 +139,7 @@ pub async fn inspect_with_timeout(
         warn!(
             container_id,
             status = %output.status,
+            stderr = stderr_excerpt(&output.stderr),
             "crictl inspect exited non-zero; identity will be cgroup-only"
         );
         return None;
@@ -152,6 +154,15 @@ pub async fn inspect_with_timeout(
     };
 
     Some(extract(&json))
+}
+
+/// The start of crictl's error output, for the log.
+fn stderr_excerpt(stderr: &[u8]) -> String {
+    String::from_utf8_lossy(stderr)
+        .trim()
+        .chars()
+        .take(500)
+        .collect()
 }
 
 /// Extract `ContainerInfo` from the parsed `crictl inspect` JSON value.

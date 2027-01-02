@@ -12,6 +12,12 @@
 //! values under secret-keyword names are rewritten in place, so
 //! `DATABASE_URL=postgres://u:pw@h/db?password=x` leaks neither.
 //!
+//! An HTTP header with a secret name (`Authorization: Bearer x`), and the
+//! token of any `Bearer x`, is redacted to the end of the entry.
+//!
+//! `/proc` guarantees no encoding, so entries are matched on their lossy text.
+//! An entry without a secret keeps its exact bytes.
+//!
 //! `/proc/<pid>/cmdline` is NUL-separated argv and gets the same per-entry
 //! treatment for `key=value`-shaped arguments, plus a lookahead rule: an
 //! argument shaped `--secret-keyword` redacts the argument that follows it.
@@ -122,16 +128,22 @@ impl Redactor {
     }
 
     fn redact_entry(entry: &[u8]) -> Vec<u8> {
-        let Ok(text) = std::str::from_utf8(entry) else {
-            return entry.to_vec();
+        let text = String::from_utf8_lossy(entry);
+        // First, because the base64 of a `Basic` credential can hold `=`.
+        let header = Self::redact_header(&text);
+        let unchanged = || {
+            header
+                .as_ref()
+                .map_or_else(|| entry.to_vec(), |h| h.clone().into_bytes())
         };
+        let text = header.as_deref().unwrap_or(&text);
         let Some((key, value)) = text.split_once('=') else {
-            return entry.to_vec();
+            return unchanged();
         };
         // The shell's working directories match `PWD` but hold no secret,
         // and they help to read a crash.
         if matches!(key, "PWD" | "OLDPWD") {
-            return entry.to_vec();
+            return unchanged();
         }
         if key_is_secret(key) || looks_secret_value(value) {
             return format!("{key}={REDACTED}").into_bytes();
@@ -141,8 +153,26 @@ impl Redactor {
         let pairs = Self::redact_pairs(url.as_deref().unwrap_or(value));
         match pairs.or(url) {
             Some(rewritten) => format!("{key}={rewritten}").into_bytes(),
-            None => entry.to_vec(),
+            None => unchanged(),
         }
+    }
+
+    /// Redact from the value of a secret HTTP header, or from a bearer token,
+    /// to the end of `text`. A header needs the space after its `:`, or
+    /// `auth-service:8080` would look like one. `None` when there is neither.
+    fn redact_header(text: &str) -> Option<String> {
+        let is_name = |c: char| c.is_ascii_alphanumeric() || matches!(c, '-' | '_');
+        let header = text.match_indices(": ").find_map(|(colon, separator)| {
+            let name = text[..colon].rsplit(|c| !is_name(c)).next()?;
+            key_is_secret(name).then_some(colon + separator.len())
+        });
+        // ASCII case changes keep the byte offsets.
+        let lower = text.to_ascii_lowercase();
+        let bearer = lower.match_indices("bearer ").find_map(|(at, scheme)| {
+            (!lower[..at].ends_with(is_name)).then_some(at + scheme.len())
+        });
+        let start = header.into_iter().chain(bearer).min()?;
+        (start < text.len()).then(|| format!("{}{REDACTED}", &text[..start]))
     }
 
     /// Redact secret-keyword values in a `;`-separated connection string
@@ -169,10 +199,9 @@ impl Redactor {
     /// A valueless flag whose name matches a secret keyword (`--password`), so
     /// the *next* argv entry is its value and must go.
     fn is_secret_flag(arg: &[u8]) -> bool {
-        let Ok(text) = std::str::from_utf8(arg) else {
-            return false;
-        };
-        text.starts_with('-') && !text.contains('=') && key_is_secret(text)
+        let text = String::from_utf8_lossy(arg);
+        // `-HAuthorization: Bearer x` holds its own value.
+        text.starts_with('-') && !text.contains(['=', ' ']) && key_is_secret(&text)
     }
 
     /// Redact credentials inside a `scheme://...` URL: a userinfo password, a
@@ -547,27 +576,61 @@ mod tests {
         );
     }
 
-    /// Known limitation, pinned by this test: `/proc`
-    /// guarantees no encoding, and a non-UTF-8 entry is passed through
-    /// verbatim - keyword matching needs `str`. A secret in such an entry is
-    /// not redacted. The NUL framing around it still survives, so one bad
-    /// entry never corrupts the rest of the blob.
     #[test]
-    fn non_utf8_entries_pass_through_unredacted() {
-        let mut raw = Vec::new();
-        raw.extend_from_slice(b"DB_PASSWORD=");
-        raw.extend_from_slice(&[0xff, 0xfe]); // invalid UTF-8
-        raw.push(0);
-        raw.extend_from_slice(b"API_TOKEN=plain-secret\0");
-
-        let got = Redactor::default().redact_environ(&raw);
-        let entries: Vec<&[u8]> = got.split(|&b| b == 0).filter(|e| !e.is_empty()).collect();
-
-        assert_eq!(entries.len(), 2, "framing preserved");
-        assert_eq!(entries[0], b"DB_PASSWORD=\xff\xfe");
+    fn redacts_http_headers_and_bearer_tokens() {
+        let raw = environ(&[
+            "curl",
+            "-H",
+            "Authorization: Bearer abc.def",
+            "-H",
+            "Authorization: Basic dXNlcjpwYXNz==",
+            "-HX-Api-Key: k1",
+            "https://h/path",
+            "--header=authorization: bearer abc",
+            "--extra=Bearer abc",
+            "Accept: text/html",
+            "auth-service:8080",
+            "Authorization: ",
+        ]);
         assert_eq!(
-            entries[1], b"API_TOKEN=<redacted>",
-            "a following valid entry is still redacted"
+            parse(&Redactor::default().redact_cmdline(&raw)),
+            vec![
+                "curl",
+                "-H",
+                "Authorization: <redacted>",
+                "-H",
+                "Authorization: <redacted>",
+                "-HX-Api-Key: <redacted>",
+                "https://h/path",
+                "--header=authorization: <redacted>",
+                "--extra=Bearer <redacted>",
+                "Accept: text/html",
+                "auth-service:8080",
+                "Authorization: ",
+            ],
+        );
+        // A secret before the header goes too.
+        assert_eq!(
+            parse(&Redactor::default().redact_environ(&environ(&["SECRET=s Authorization: x"]))),
+            vec!["SECRET=<redacted>"],
+        );
+    }
+
+    #[test]
+    fn redacts_secrets_in_non_utf8_entries_and_keeps_other_bytes() {
+        let raw = b"DB_PASSWORD=\xff\xfe\0NAME=caf\xe9\0\xff_TOKEN=x\0API_TOKEN=plain-secret\0";
+        assert_eq!(
+            Redactor::default().redact_environ(raw),
+            "DB_PASSWORD=<redacted>\0NAME="
+                .bytes()
+                .chain(*b"caf\xe9\0")
+                .chain("\u{fffd}_TOKEN=<redacted>\0API_TOKEN=<redacted>\0".bytes())
+                .collect::<Vec<u8>>(),
+        );
+        let argv = b"app\0--password\0\xff\xfe\0--token\xff\0abc\0";
+        assert_eq!(
+            Redactor::default().redact_cmdline(argv),
+            b"app\0--password\0<redacted>\0--token\xff\0<redacted>\0",
         );
     }
 }

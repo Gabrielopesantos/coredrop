@@ -160,15 +160,14 @@ pub struct HandlerConfig {
     /// `None` lets crictl use its own default/`CONTAINER_RUNTIME_ENDPOINT`.
     pub cri_runtime_endpoint: Option<String>,
     /// Max uncompressed core bytes stored per crash; `0` = unlimited. The
-    /// remainder is drained but not stored.
+    /// rest is not read.
     pub max_core_bytes: u64,
     /// Max core uploads per pod per hour; `0` = unlimited. Suppressed
     /// crashes still get a manifest, but no core and no proc snapshot.
     pub max_cores_per_pod_per_hour: u32,
     /// Deadline in seconds for draining the core into the spool; `0` = no
-    /// deadline. On expiry the handler stops reading, keeps a core that was
-    /// already truncated (else drops it), spools the manifest and exits,
-    /// freeing its `core_pipe_limit` slot instead of letting a hung disk hold it.
+    /// deadline. On expiry the handler drops the core, spools the snapshot and
+    /// the manifest and exits, freeing its `core_pipe_limit` slot instead of letting a hung disk hold it.
     pub core_write_timeout_secs: u64,
     /// Timeout in seconds for `crictl inspect` in the handler; `0` = no timeout.
     /// crictl runs after the handler releases the core pipe, so this only

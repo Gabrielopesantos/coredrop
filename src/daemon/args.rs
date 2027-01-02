@@ -76,8 +76,8 @@ pub(crate) struct DaemonArgs {
     pub(crate) cri_runtime_endpoint: Option<String>,
 
     /// Max uncompressed core size stored per crash, as a quantity (`2Gi`,
-    /// `500M`, bytes without a suffix); 0 = unlimited. The remainder of the
-    /// stream is drained but not stored.
+    /// `500M`, bytes without a suffix); 0 = unlimited. The rest of the
+    /// core is not read.
     #[arg(long = "max-core-size", default_value = "2Gi", value_name = "SIZE", value_parser = crate::config::parse_size)]
     pub(crate) max_core_bytes: u64,
 
@@ -89,7 +89,6 @@ pub(crate) struct DaemonArgs {
     /// Wall-clock deadline (seconds) for draining one core into the spool;
     /// 0 = no deadline. On expiry the handler drops the core and exits,
     /// freeing its `core_pipe_limit` slot instead of letting a hung disk hold it.
-    /// A core already truncated by a size limit keeps its stored part.
     #[arg(long, default_value_t = crate::config::DEFAULT_CORE_WRITE_TIMEOUT_SECS)]
     pub(crate) core_write_timeout_secs: u64,
 

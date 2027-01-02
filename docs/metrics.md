@@ -24,9 +24,9 @@ daemon, and the daemon counts it.
 | Metric | Type | Labels | Meaning |
 | --- | --- | --- | --- |
 | `coredrop_captures_total` | counter | `outcome` | Captures by final outcome (see below) |
-| `coredrop_core_bytes_total` | counter | - | Uncompressed core bytes that done captures read from the kernel |
+| `coredrop_core_bytes_total` | counter | - | Uncompressed core bytes that done captures read from the kernel. The part of a core past a size limit is not read |
 | `coredrop_stored_bytes_total` | counter | - | Compressed core bytes that done captures stored; a `failed` capture stores nothing |
-| `coredrop_cores_truncated_total` | counter | - | Done captures with a truncated core: size cap, full spool or stream error. The manifest has the reason. A `failed` capture is not counted |
+| `coredrop_cores_truncated_total` | counter | - | Done captures with a truncated core: size cap, full spool, interrupted dump or stream error. The manifest has the reason. A `failed` capture is not counted |
 | `coredrop_upload_attempts_total` | counter | `result` = `ok`/`error` | Upload attempts of spooled captures |
 | `coredrop_upload_duration_seconds` | histogram | - | Time to upload one spooled capture: core, proc snapshot and manifest |
 | `coredrop_bundles_expired_total` | counter | - | Spooled captures deleted because they were past `--spool-max-age-secs` |

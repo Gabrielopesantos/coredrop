@@ -1,7 +1,7 @@
 //! The core drain: the kernel's core stream goes through zstd and sha256
 //! into the bundle's core file in one pass, so the uncompressed core never
-//! lands on disk or in memory. The drain stops storing (but keeps reading)
-//! at the size cap or when the spool budget is used up.
+//! lands on disk or in memory. The drain stops at the size cap or when the
+//! spool budget is used up; the closed pipe then ends the dump.
 
 use std::path::PathBuf;
 use std::pin::Pin;
@@ -16,6 +16,7 @@ use tokio::time::{Instant, timeout_at};
 use tracing::warn;
 
 use crate::handler::buildid::hex;
+use crate::handler::elf::CoreSizeProbe;
 use crate::manifest::TruncatedReason;
 use crate::spool::SpoolBudget;
 
@@ -34,6 +35,9 @@ const BUDGET_FLUSH_INTERVAL: u64 = 1024 * 1024;
 pub struct CoreStats {
     /// Uncompressed bytes drained from the kernel's core pipe.
     pub bytes: u64,
+    /// The core's full uncompressed size from its ELF headers. `None` when
+    /// they do not give it.
+    pub declared_bytes: Option<u64>,
     /// Bytes stored (zstd-compressed).
     pub stored_bytes: u64,
     /// sha256 (hex) of the *stored* bytes - the zstd-compressed core.
@@ -41,6 +45,15 @@ pub struct CoreStats {
     pub sha256: Option<String>,
     /// Why the stored core is incomplete; `None` when it is complete.
     pub truncated: Option<TruncatedReason>,
+}
+
+impl CoreStats {
+    /// The core's full uncompressed size, as far as it is known: a truncated
+    /// core is not read to its end.
+    #[must_use]
+    pub fn full_size(&self) -> u64 {
+        self.declared_bytes.unwrap_or(0).max(self.bytes)
+    }
 }
 
 /// The drain passed its deadline before the core stream ended.
@@ -92,14 +105,14 @@ impl CoreDrain {
         }
     }
 
-    /// Drain `reader` to its end and store the core. `deadline`, when set,
-    /// bounds the whole drain: the handler holds a `core_pipe_limit` slot
+    /// Drain `reader` to its end, or to a size limit, and store the core. The
+    /// caller then closes the pipe. `deadline`, when set, bounds the whole drain: the handler holds a `core_pipe_limit` slot
     /// while this call runs.
     ///
     /// # Errors
     ///
-    /// [`CoreWriteTimeout`] when `deadline` passes before a core is truncated,
-    /// and otherwise only when the core file cannot be created or written.
+    /// [`CoreWriteTimeout`] when `deadline` passes before the core is stored,
+    /// An open timeout fails the capture because the file may still appear.
     pub async fn drain_core<R>(
         &self,
         reader: &mut R,
@@ -108,12 +121,18 @@ impl CoreDrain {
     where
         R: AsyncRead + Unpin + ?Sized,
     {
-        let file = tokio::fs::OpenOptions::new()
+        let deadline_at = deadline.map(|d| Instant::now() + d);
+        // A cancelled open can still create the file. Fail the capture so the
+        // caller discards the whole directory before a late open can publish it.
+        let mut options = tokio::fs::OpenOptions::new();
+        let open = options
             .write(true)
             .create_new(true)
             .mode(0o600)
-            .open(&self.path)
+            .open(&self.path);
+        let file = race(open, deadline_at)
             .await
+            .context("core drain exceeded the deadline while opening the core")?
             .with_context(|| format!("creating {}", self.path.display()))?;
         // The caller syncs the file once it has released the core pipe: a
         // slow fsync must not hold the kernel's `core_pipe_limit` slot.
@@ -123,16 +142,19 @@ impl CoreDrain {
             self.max_core_bytes,
             self.max_stored_bytes,
             self.budget.as_ref(),
-            deadline,
+            deadline_at,
         )
         .await?;
         Ok(stats)
     }
 }
 
-/// Time to finish a truncated core when the deadline passes while the rest
-/// of the stream is read only to count it.
-const FINALIZE_GRACE: Duration = Duration::from_secs(5);
+fn read_limit(cap: u64, drained: u64, capacity: usize) -> usize {
+    let remaining = cap.saturating_sub(drained).max(1);
+    usize::try_from(remaining)
+        .unwrap_or(usize::MAX)
+        .min(capacity)
+}
 
 /// Put `deadline_at` on one await.
 async fn race<T>(
@@ -174,34 +196,32 @@ fn spool_filled(budget: Option<&SpoolBudget>, stored: u64, checked_at: &mut u64)
     *checked_at = stored;
     let full = !budget.has_room();
     if full {
-        warn!(
-            stored,
-            "spool is full - keeping the core so far, draining the rest"
-        );
+        warn!(stored, "spool is full - keeping the core so far");
     }
     full
 }
 
-/// Stream `core` through zstd into `sink` until EOF, hashing what is stored.
-/// Past `max_core_bytes` uncompressed or `max_stored_bytes` compressed the
-/// rest of the stream is drained but not stored. The compressed check runs
-/// after each [`BUDGET_FLUSH_INTERVAL`] of input, so the stored size can pass
-/// `max_stored_bytes` by up to that much. With a `budget`, the whole spool is
-/// checked again after each `recheck_every` stored bytes, and storing stops
-/// when it is full. Returns the stats and the sink.
-pub(crate) async fn stream_core_through_zstd<R, W>(
+/// Stream `core` through zstd into `sink`, hashing what is stored, until EOF
+/// or a limit: `max_core_bytes` uncompressed or `max_stored_bytes`
+/// compressed. The rest of a core past a limit is not read. The compressed
+/// check runs after each [`BUDGET_FLUSH_INTERVAL`] of input, so the stored
+/// size can pass `max_stored_bytes` by up to that much. With a `budget`, the
+/// whole spool is checked again after each `recheck_every` stored bytes. An
+/// EOF before the size that the core's ELF headers declare is a truncated
+/// core: the kernel ends an interrupted dump with a normal EOF. Returns the
+/// stats and the sink.
+async fn stream_core_through_zstd<R, W>(
     core: &mut R,
     sink: W,
     max_core_bytes: u64,
     max_stored_bytes: u64,
     budget: Option<&SpoolBudget>,
-    deadline: Option<Duration>,
+    deadline_at: Option<Instant>,
 ) -> Result<(CoreStats, W)>
 where
     R: AsyncRead + Unpin + ?Sized,
     W: AsyncWrite + Unpin,
 {
-    let deadline_at = deadline.map(|d| Instant::now() + d);
     let cap = if max_core_bytes == 0 {
         u64::MAX
     } else {
@@ -219,81 +239,72 @@ where
     let mut written = 0u64;
     let mut unflushed = 0u64;
     let mut checked_at = 0u64;
-    // Set when storing stops; the rest of the stream is only counted.
-    let mut truncated_reason: Option<TruncatedReason> = None;
-    let mut finalize_by = deadline_at;
-    loop {
-        match race(core.read(&mut buf), deadline_at).await {
+    let mut probe = CoreSizeProbe::default();
+    let truncated = loop {
+        // Stop at the cap. Only an unknown size needs one byte of lookahead.
+        let limit = read_limit(cap, drained, buf.len());
+        let n = match race(core.read(&mut buf[..limit]), deadline_at).await {
             Err(_elapsed) => {
-                if truncated_reason.is_none() {
-                    warn!(drained, "core drain exceeded the deadline while reading");
-                    return Err(CoreWriteTimeout { bytes: drained }.into());
-                }
-                // Past the size cap or the spool budget, the rest is only read
-                // to count it. The stored prefix is complete: keep it, and
-                // give the encoder a short time to finish it.
-                warn!(
-                    drained,
-                    "core write timeout passed after truncation; keeping the stored part"
-                );
-                finalize_by = Some(Instant::now() + FINALIZE_GRACE);
-                break;
+                warn!(drained, "core drain exceeded the deadline while reading");
+                return Err(CoreWriteTimeout { bytes: drained }.into());
             }
-            Ok(Ok(0)) => break,
-            Ok(Ok(n)) => {
-                drained += n as u64;
-                if truncated_reason.is_none() && encoder.get_ref().bytes >= max_stored_bytes {
+            Ok(Ok(0)) => {
+                if probe.is_cut_off(drained) {
                     warn!(
-                        max_stored_bytes,
-                        "spool budget used up - keeping the core so far, draining the rest"
-                    );
-                    truncated_reason = Some(TruncatedReason::SpoolFull);
-                }
-                // min() keeps the value <= n, so the conversion back to usize cannot fail.
-                let take = if truncated_reason.is_none() {
-                    usize::try_from((n as u64).min(cap.saturating_sub(written))).unwrap_or(n)
-                } else {
-                    0
-                };
-                if take > 0 {
-                    encoder_step(
-                        encoder.write_all(&buf[..take]),
-                        deadline_at,
                         drained,
-                        "writing",
-                    )
-                    .await?;
-                    written += take as u64;
-                    unflushed += take as u64;
-                    if max_stored_bytes != u64::MAX && unflushed >= BUDGET_FLUSH_INTERVAL {
-                        unflushed = 0;
-                        encoder_step(encoder.flush(), deadline_at, drained, "flushing").await?;
-                        // The flush put the stored bytes on disk, so the
-                        // spool's usage includes them.
-                        if spool_filled(budget, encoder.get_ref().bytes, &mut checked_at) {
-                            truncated_reason = Some(TruncatedReason::SpoolFull);
-                        }
-                    }
-                }
-                if truncated_reason.is_none() && take < n {
-                    warn!(
-                        cap,
-                        "core exceeds size cap - storing first {cap} bytes, draining the rest"
+                        declared = probe.size(),
+                        "core stream ended early - finalizing partial core as truncated"
                     );
-                    truncated_reason = Some(TruncatedReason::SizeCap);
+                    break Some(TruncatedReason::Interrupted);
                 }
+                break None;
             }
+            Ok(Ok(n)) => n,
             Ok(Err(e)) => {
                 warn!(error = %e, drained, "core stream read error - finalizing partial core as truncated");
-                // A core cut at the size cap or the spool budget keeps that
-                // reason: the stored prefix is complete.
-                truncated_reason.get_or_insert(TruncatedReason::StreamError);
-                break;
+                break Some(TruncatedReason::StreamError);
+            }
+        };
+        drained += n as u64;
+        probe.push(&buf[..n]);
+        if encoder.get_ref().bytes >= max_stored_bytes {
+            warn!(
+                max_stored_bytes,
+                "spool budget used up - keeping the core so far"
+            );
+            break Some(TruncatedReason::SpoolFull);
+        }
+        // min() keeps the value <= n, so the conversion back to usize cannot fail.
+        let take = usize::try_from((n as u64).min(cap.saturating_sub(written))).unwrap_or(n);
+        if take > 0 {
+            encoder_step(
+                encoder.write_all(&buf[..take]),
+                deadline_at,
+                drained,
+                "writing",
+            )
+            .await?;
+            written += take as u64;
+            unflushed += take as u64;
+            if max_stored_bytes != u64::MAX && unflushed >= BUDGET_FLUSH_INTERVAL {
+                unflushed = 0;
+                encoder_step(encoder.flush(), deadline_at, drained, "flushing").await?;
+                // The flush put the stored bytes on disk, so the spool's
+                // usage includes them.
+                if spool_filled(budget, encoder.get_ref().bytes, &mut checked_at) {
+                    break Some(TruncatedReason::SpoolFull);
+                }
             }
         }
-    }
+        // At exactly the cap, the declared size tells that more follows: do
+        // not wait for it, the dump can stall.
+        if take < n || (written >= cap && probe.is_cut_off(drained)) {
+            warn!(cap, "core exceeds size cap - storing first {cap} bytes");
+            break Some(TruncatedReason::SizeCap);
+        }
+    };
 
-    encoder_step(encoder.shutdown(), finalize_by, drained, "finalizing").await?;
+    encoder_step(encoder.shutdown(), deadline_at, drained, "finalizing").await?;
 
     let HashingWriter {
         inner,
@@ -303,9 +314,10 @@ where
     Ok((
         CoreStats {
             bytes: drained,
+            declared_bytes: probe.size(),
             stored_bytes,
             sha256: Some(hex(&hasher.finalize())),
-            truncated: truncated_reason,
+            truncated,
         },
         inner,
     ))
@@ -353,6 +365,7 @@ mod tests {
     use tempfile::TempDir;
 
     use super::*;
+    use crate::handler::elf::tests::synthetic_core;
     use crate::testutil::{FlakyReader, StallReader};
 
     use crate::spool::{Bundle, CORE_FILE, Spool};
@@ -436,42 +449,88 @@ mod tests {
         assert_eq!(unzstd(&stored).await, chunk);
     }
 
+    /// The kernel ends an interrupted dump with a normal EOF, so only the
+    /// ELF headers show that the core is incomplete.
     #[tokio::test]
-    async fn a_read_error_after_the_cap_keeps_the_size_cap_reason() {
-        let chunk = vec![0x5Au8; 50_000];
-        let (_dir, _spool, bundle) = bundle();
+    async fn an_eof_before_the_declared_size_is_a_truncated_core() {
+        let core = synthetic_core(3_000_000);
+        for (sent, truncated) in [
+            (core.len(), None),
+            (core.len() - 1, Some(TruncatedReason::Interrupted)),
+            (1_000_000, Some(TruncatedReason::Interrupted)),
+        ] {
+            let (_dir, _spool, bundle) = bundle();
+            let mut reader = &core[..sent];
+            let stats = drain(&bundle, &mut reader, 0, u64::MAX, None)
+                .await
+                .unwrap();
 
-        let mut reader = FlakyReader {
-            chunk: chunk.clone(),
-            sent: false,
-        };
-        let stats = drain(&bundle, &mut reader, 1_000, u64::MAX, None)
-            .await
-            .unwrap();
-
-        assert_eq!(stats.truncated, Some(TruncatedReason::SizeCap));
-        let stored = std::fs::read(bundle.path(CORE_FILE)).unwrap();
-        assert_eq!(unzstd(&stored).await, chunk[..1_000]);
+            assert_eq!(stats.truncated, truncated, "{sent} bytes sent");
+            assert_eq!(stats.bytes, sent as u64);
+            assert_eq!(stats.full_size(), core.len() as u64);
+            let stored = std::fs::read(bundle.path(CORE_FILE)).unwrap();
+            assert_eq!(unzstd(&stored).await, &core[..sent]);
+        }
     }
 
     #[tokio::test]
-    async fn caps_stored_core_but_drains_and_counts_everything() {
-        let core: Vec<u8> = (0..50_000u32).map(|i| (i % 251) as u8).collect();
+    async fn stops_reading_at_the_size_cap_and_still_knows_the_full_size() {
+        let core = synthetic_core(4_000_000);
         let (_dir, _spool, bundle) = bundle();
 
         let mut reader: &[u8] = &core;
-        let stats = drain(&bundle, &mut reader, 10_000, u64::MAX, None)
+        let stats = drain(&bundle, &mut reader, 1_000_000, u64::MAX, None)
             .await
             .unwrap();
 
-        assert_eq!(stats.bytes, 50_000, "full stream drained and counted");
         assert_eq!(stats.truncated, Some(TruncatedReason::SizeCap));
-        let stored = std::fs::read(bundle.path(CORE_FILE)).unwrap();
-        assert_eq!(
-            unzstd(&stored).await,
-            &core[..10_000],
-            "stored core holds exactly the first cap bytes"
+        assert!(
+            stats.bytes <= 1_000_000 + CORE_READ_CHUNK as u64,
+            "read {} bytes",
+            stats.bytes
         );
+        assert_eq!(stats.bytes, (core.len() - reader.len()) as u64);
+        assert_eq!(stats.full_size(), 4_000_000);
+        let stored = std::fs::read(bundle.path(CORE_FILE)).unwrap();
+        assert_eq!(unzstd(&stored).await, &core[..1_000_000]);
+    }
+
+    #[tokio::test]
+    async fn a_cap_inside_the_headers_has_a_stable_lower_bound() {
+        let core = synthetic_core(4_000_000);
+        for split in [64, 4096] {
+            let (_dir, _spool, bundle) = bundle();
+            let mut reader = (&core[..split]).chain(&core[split..]);
+            let stats = drain(&bundle, &mut reader, 64, u64::MAX, None)
+                .await
+                .unwrap();
+            assert_eq!(stats.full_size(), 64);
+            assert_eq!(stats.truncated, Some(TruncatedReason::SizeCap));
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_stall_at_exactly_the_cap_keeps_the_core() {
+        let core = synthetic_core(4 << 20);
+        let (_dir, _spool, bundle) = bundle();
+        let mut reader = (&core[..1 << 20]).chain(StallReader);
+        let deadline = Some(Duration::from_secs(1));
+        let stats = drain(&bundle, &mut reader, 1 << 20, u64::MAX, deadline)
+            .await
+            .unwrap();
+        assert_eq!(stats.truncated, Some(TruncatedReason::SizeCap));
+        assert_eq!(stats.bytes, 1 << 20);
+    }
+
+    #[tokio::test]
+    async fn a_core_of_exactly_the_cap_is_complete() {
+        let core = synthetic_core(1_000_000);
+        let (_dir, _spool, bundle) = bundle();
+        let mut reader: &[u8] = &core;
+        let stats = drain(&bundle, &mut reader, 1_000_000, u64::MAX, None)
+            .await
+            .unwrap();
+        assert_eq!(stats.truncated, None);
     }
 
     /// `len` bytes of xorshift output. It is incompressible, so compressed
@@ -496,7 +555,7 @@ mod tests {
         let mut reader: &[u8] = &core;
         let stats = drain(&bundle, &mut reader, 0, 300_000, None).await.unwrap();
 
-        assert_eq!(stats.bytes, core.len() as u64, "full stream drained");
+        assert!(!reader.is_empty(), "the rest is not read");
         assert_eq!(stats.truncated, Some(TruncatedReason::SpoolFull));
         assert!(
             stats.stored_bytes < 300_000 + 2 * BUDGET_FLUSH_INTERVAL,
@@ -549,10 +608,10 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn deadline_after_the_size_cap_keeps_the_stored_part() {
+    async fn a_stall_after_the_size_cap_does_not_delay_the_core() {
         let core: Vec<u8> = (0..50_000u32).map(|i| (i % 251) as u8).collect();
         let (_dir, _spool, bundle) = bundle();
-        // The kernel sends the first part of the core, then stalls.
+        // The kernel sends more than the cap, then stalls.
         let mut reader = (&core[..]).chain(StallReader);
 
         let stats = drain(
@@ -566,7 +625,6 @@ mod tests {
         .unwrap();
 
         assert_eq!(stats.truncated, Some(TruncatedReason::SizeCap));
-        assert_eq!(stats.bytes, 50_000, "the bytes read before the deadline");
         let stored = std::fs::read(bundle.path(CORE_FILE)).unwrap();
         assert_eq!(unzstd(&stored).await, &core[..10_000]);
     }
